@@ -1,6 +1,6 @@
 """Telegram-бот: склад компьютерных комплектующих.
 
-Версия 0.7. Список изменений по версиям: CHANGELOG.md
+Версия 0.8. Список изменений по версиям: CHANGELOG.md
 
 Запуск:
     1. Один раз впиши BOT_TOKEN и OWNER_ID в файл .env рядом с main.py.
@@ -29,8 +29,9 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import (BufferedInputFile, CallbackQuery, InlineKeyboardButton,
-                           InlineKeyboardMarkup, Message)
+from aiogram.types import (BotCommand, BufferedInputFile, CallbackQuery, InlineKeyboardButton,
+                           InlineKeyboardMarkup, InputMediaDocument, KeyboardButton, Message,
+                           ReplyKeyboardMarkup)
 
 # ---------------------------------------------------------------------------
 # НАСТРОЙКИ
@@ -56,7 +57,7 @@ TOKEN = os.getenv("BOT_TOKEN")
 # Если задать OWNER_ID, бот будет отвечать только тебе (иначе любой, кто найдёт бота,
 # сможет менять твой склад). Свой id можно узнать у бота @userinfobot.
 # Несколько человек с общей базой: id через запятую, например 111111111,222222222.
-# Первый в списке — владелец: ему приходят ежедневные копии, только он может /restore.
+# Первый в списке — владелец: только он может /restore. Копия базы с 0.8 — у каждого своя.
 _owners = [x for x in re.split(r"[,;\s]+", os.getenv("OWNER_ID") or "") if x]
 if not all(x.isdigit() for x in _owners):
     raise SystemExit("OWNER_ID: только цифры, несколько id — через запятую, например 111111111,222222222.")
@@ -68,10 +69,10 @@ OWNER_ID = ALLOWED_IDS[0] if ALLOWED_IDS else 0
 DATA_DIR = Path(os.getenv("DATA_DIR") or Path(__file__).parent)
 DB_PATH = DATA_DIR / "warehouse.db"
 
-# Автобэкап: раз в день бот присылает владельцу файл базы в это время (по TZ_HOURS)
+# Автобэкап: раз в день в это время (по TZ_HOURS) бот тихо обновляет закреплённый файл базы
 BACKUP_HOUR = 23
 
-VERSION = "0.7.1"
+VERSION = "0.8"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -94,13 +95,17 @@ COUNTS = ["1", "2", "3", "4", "5", "6", "8", "10"]
 CORES = ["1", "2", "3", "4", "6", "8", "10", "12", "14", "16", "20", "24", "32"]
 # Допустимые значения потоков: из них бот выбирает только подходящие под число ядер
 THREAD_VALUES = [1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32, 36, 40, 48, 56, 64]
+FAN_CONNECTORS = ["3-pin", "4-pin PWM", "Molex", "SATA", "2-pin"]
+PSU_CERTS = ["Без сертификата", "80+ White", "80+ Bronze", "80+ Silver", "80+ Gold",
+             "80+ Platinum", "80+ Titanium"]
 
 
 # ---------------------------------------------------------------------------
 # ОПИСАНИЕ КАТЕГОРИЙ И ИХ ХАРАКТЕРИСТИК
 # Чтобы добавить новую характеристику, достаточно дописать field(...) в нужную категорию.
 # kind: "text" (вводится вручную), "number" (дробное число), "int" (целое),
-#       "choice" (выбор кнопками, внизу всегда есть "Другое").
+#       "choice" (выбор кнопками, внизу всегда есть "Другое"),
+#       "multi" (несколько вариантов галочками + «Готово»; хранится списком, с 0.8).
 # numeric=True у choice: варианты и «Другое» это числа.
 # minimum / maximum: допустимые границы для чисел.
 # ---------------------------------------------------------------------------
@@ -277,6 +282,8 @@ CATEGORIES = {
             field("name", "Название", hint="Например: Deepcool RF120"),
             field("size", "Размер", "choice", ["40", "60", "80", "90", "92", "120", "140", "200"],
                   unit="мм", numeric=True, integer=True),
+            field("connector", "Подключение", "multi", FAN_CONNECTORS, optional=True,
+                  hint="Отметь все разъёмы: бывают двойные, например Molex + 3-pin"),
             field("count", "Количество", "choice", COUNTS, unit="шт", numeric=True, integer=True),
             price_field(),
             field("notes", "Особенности", optional=True, hint="Любые заметки"),
@@ -306,12 +313,14 @@ CATEGORIES = {
         "title": "Блок питания",
         "plural": "Блоки питания",
         "add": "Добавить блок питания",
-        "list_hint": ["power"],
+        "list_hint": ["power", "cert"],
         "fields": [
             field("name", "Название", hint="Например: Chieftec GPE-500S"),
             field("power", "Мощность", "choice",
                   ["300", "350", "400", "450", "500", "550", "600", "650", "700", "750", "850", "1000", "1200"],
                   unit="Вт", numeric=True, integer=True),
+            field("cert", "Сертификат", "choice", PSU_CERTS, optional=True, allow_other=False,
+                  hint="Значок 80 PLUS на наклейке или коробке. Если не знаешь, пропусти"),
             field("v12_unit", "Линия 12V: как указать", "choice", ["В ваттах (Вт)", "В амперах (А)"],
                   optional=True, hidden=True, allow_other=False, then=["v12"],
                   hint="Смотри на наклейке блока строку +12V. Можно пропустить"),
@@ -892,9 +901,9 @@ def unit_of(fld, values=None):
 
 def plain(fld, value, values=None):
     """Значение для показа без HTML: '3.4 ГГц', 'DDR4' или '—'."""
-    if value is None or value == "":
+    if value is None or value == "" or value == []:
         return "—"
-    text = str(value)
+    text = " + ".join(map(str, value)) if isinstance(value, list) else str(value)
     unit = unit_of(fld, values)
     if unit:
         text += " " + unit
@@ -1027,6 +1036,8 @@ def part_label(part, with_price=False):
             text = plain(get_field(part["cat"], key), value, part["data"])
             if key == "lighting":  # «Есть» в списке непонятно, пишем словами
                 text = "с подсветкой" if value == "Есть" else "без подсветки"
+            if key == "cert" and value == PSU_CERTS[0]:  # «Без сертификата» в списке не нужен
+                continue
             bits.append(text)
     count = part["data"].get("count")
     if isinstance(count, (int, float)) and count > 1:
@@ -1687,6 +1698,19 @@ EXPENSE_FIELD = field("expense", "Сумма", "number")          # строго
 OVERHEAD_FIELD = field("overhead", "Авто-расходы", "number", minimum=0)
 
 
+def multi_choices(fld, values, selected):
+    """Кнопки поля с галочками: готовые варианты + свои, введённые через «Другое»."""
+    base = list(fld_options(fld, values))
+    return base + [x for x in selected if x not in base]
+
+
+def multi_value(fld, values, selected):
+    """Выбранное в постоянном порядке (как в списке вариантов): так одинаковые детали
+    с одним и тем же набором разъёмов считаются одинаковыми. Пусто -> None."""
+    ordered = [x for x in multi_choices(fld, values, selected) if x in selected]
+    return ordered or None
+
+
 async def ask(message, state, edit):
     """Задаёт вопрос про текущее поле."""
     data = await state.get_data()
@@ -1705,7 +1729,22 @@ async def ask(message, state, edit):
         head = f"{ic(data['cat'])} <b>{cat['add']}</b>\nШаг {data['idx'] + 1} из {len(cat['fields'])}"
 
     rows = []
-    if fld["kind"] == "choice" and not other:
+    if fld["kind"] == "multi" and not other:
+        selected = data.get("multi_sel") or []
+        body = f"Отметь всё подходящее: <b>{fld['label']}</b>\nПотом нажми «✔️ Готово»."
+        if fld["hint"]:
+            body += f"\n<i>{esc(fld['hint'])}</i>"
+        if selected:
+            body += f"\n\nВыбрано: <b>{esc(' + '.join(multi_value(fld, data['values'], selected)))}</b>"
+        buttons = [btn(("✅ " if option in selected else "▫️ ") + option, f"mopt:{key}:{i}")
+                   for i, option in enumerate(multi_choices(fld, data["values"], selected))]
+        rows += chunk(buttons, 2)
+        if fld["allow_other"]:
+            rows.append([btn("✏️ Другое", f"opt:{key}:other")])
+        rows.append([btn("✔️ Готово", f"mdone:{key}")])
+        if fld["optional"]:
+            rows.append([btn("🧹 Очистить" if single else "⏭ Пропустить", f"skip:{key}")])
+    elif fld["kind"] == "choice" and not other:
         body = f"Выбери: <b>{fld['label']}</b>"
         if fld["hint"]:
             body += f"\n<i>{esc(fld['hint'])}</i>"
@@ -1792,7 +1831,9 @@ async def accept_value(message, state, value, via_callback):
         await show_card(message, part_id, edit=via_callback)
         return
 
-    await state.update_data(values=values, idx=next_idx, other=False)
+    await state.update_data(values=values, idx=next_idx, other=False,
+                            multi_sel=list(values.get(fields[next_idx]["key"]) or [])
+                            if fields[next_idx]["kind"] == "multi" else [])
     await ask(message, state, edit=via_callback)
 
 
@@ -1824,10 +1865,47 @@ if ALLOWED_IDS:
 
 
 # --- навигация -------------------------------------------------------------
+MENU_BUTTON = "📋 Меню"
+# Постоянная кнопка внизу экрана (вместо клавиатуры): открывает главное меню новым сообщением
+REPLY_KB = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=MENU_BUTTON)]],
+                               resize_keyboard=True, is_persistent=True)
+MENU_BUTTON_TEXT = f"Кнопка «{MENU_BUTTON}» внизу всегда открывает главное меню 👇"
+BOT_COMMANDS = [
+    BotCommand(command="menu", description="Главное меню"),
+    BotCommand(command="backup", description="Обновить копию базы"),
+    BotCommand(command="start", description="Перезапуск и кнопка «Меню»"),
+]
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
+    await message.answer(MENU_BUTTON_TEXT, reply_markup=REPLY_KB)
     await message.answer(HOME_TEXT, reply_markup=main_menu())
+
+
+@dp.message(Command("menu"))
+@dp.message(F.text == MENU_BUTTON)
+async def cmd_menu(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    await state.clear()
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))  # недописанный вопрос
+    await message.answer(HOME_TEXT, reply_markup=main_menu())
+
+
+async def announce_update(bot):
+    """Один раз после выхода 0.8: каждому пользователю — кнопка «Меню» и главное меню."""
+    for chat_id in ALLOWED_IDS:
+        key = f"menu_button:{chat_id}"
+        if get_setting_text(key):
+            continue
+        try:
+            await bot.send_message(chat_id, f"🆕 Бот обновлён до v{VERSION}.\n\n{MENU_BUTTON_TEXT}",
+                                   reply_markup=REPLY_KB)
+            await bot.send_message(chat_id, HOME_TEXT, reply_markup=main_menu())
+            set_setting(key, VERSION)
+        except Exception:
+            logging.exception("Не получилось показать кнопку «Меню» в чате %s", chat_id)
 
 
 @dp.callback_query(F.data == "home")
@@ -1965,12 +2043,12 @@ async def cb_build_pick(cb: CallbackQuery, state: FSMContext):
     _, build_id, cat_key = cb.data.split(":")
     build_id = int(build_id)
     if cat_key not in CATEGORIES:
-        await cb.answer("Кнопка устарела. Нажми /start", show_alert=True)
+        await cb.answer("Кнопка устарела. Нажми «📋 Меню» внизу", show_alert=True)
         return
     if build_id:  # 0 = новая сборка, её ещё нет в базе
         build = get_build(build_id)
         if build is None:
-            await cb.answer("Кнопка устарела. Нажми /start", show_alert=True)
+            await cb.answer("Кнопка устарела. Нажми «📋 Меню» внизу", show_alert=True)
             return
         if await build_sold_alert(cb, build):
             return
@@ -2844,7 +2922,7 @@ async def cb_stats(cb: CallbackQuery, state: FSMContext):
         if mode not in ("m", "w", "a"):
             raise ValueError
     except ValueError:
-        await cb.answer("Кнопка устарела. Нажми /start", show_alert=True)
+        await cb.answer("Кнопка устарела. Нажми «📋 Меню» внизу", show_alert=True)
         return
     await show_stats(cb.message, mode, anchor, edit=True)
     await cb.answer()
@@ -2855,7 +2933,7 @@ async def cb_category(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     cat_key = cb.data.split(":")[1]
     if cat_key not in CATEGORIES:
-        await cb.answer("Кнопка устарела. Нажми /start", show_alert=True)
+        await cb.answer("Кнопка устарела. Нажми «📋 Меню» внизу", show_alert=True)
         return
     await show_category(cb.message, cat_key, edit=True)
     await cb.answer()
@@ -2907,7 +2985,7 @@ async def cb_delete_ok(cb: CallbackQuery):
 async def cb_add(cb: CallbackQuery, state: FSMContext):
     cat_key = cb.data.split(":")[1]
     if cat_key not in CATEGORIES:
-        await cb.answer("Кнопка устарела. Нажми /start", show_alert=True)
+        await cb.answer("Кнопка устарела. Нажми «📋 Меню» внизу", show_alert=True)
         return
     await state.set_state(Form.waiting)
     await state.update_data(cat=cat_key, idx=0, values={}, single=False, part_id=None, other=False)
@@ -2946,9 +3024,12 @@ async def cb_edit_field(cb: CallbackQuery, state: FSMContext):
     if await part_in_build_alert(cb, part):
         return
     await state.set_state(Form.waiting)
+    fld = CATEGORIES[part["cat"]]["fields"][int(idx)]
+    current = part["data"].get(fld["key"])
     await state.update_data(
         cat=part["cat"], idx=int(idx), values=dict(part["data"]),
         single=True, part_id=int(part_id), other=False,
+        multi_sel=list(current) if fld["kind"] == "multi" and isinstance(current, list) else [],
     )
     await ask(cb.message, state, edit=True)
     await cb.answer()
@@ -2977,6 +3058,46 @@ async def cb_option(cb: CallbackQuery, state: FSMContext):
     await accept_value(cb.message, state, value, via_callback=True)
 
 
+@dp.callback_query(Form.waiting, F.data.startswith("mopt:"))
+async def cb_multi_toggle(cb: CallbackQuery, state: FSMContext):
+    """Поставить или снять галочку у варианта."""
+    data = await state.get_data()
+    fld = CATEGORIES[data["cat"]]["fields"][data["idx"]]
+    _, key, arg = cb.data.split(":")
+    if key != fld["key"] or cb.message.message_id != data.get("prompt_id") or fld["kind"] != "multi":
+        await cb.answer("Эта кнопка устарела")
+        return
+    selected = list(data.get("multi_sel") or [])
+    choices = multi_choices(fld, data["values"], selected)
+    if not arg.isdigit() or int(arg) >= len(choices):
+        await cb.answer("Эта кнопка устарела")
+        return
+    option = choices[int(arg)]
+    if option in selected:
+        selected.remove(option)
+    else:
+        selected.append(option)
+    await state.update_data(multi_sel=selected)
+    await cb.answer()
+    await ask(cb.message, state, edit=True)
+
+
+@dp.callback_query(Form.waiting, F.data.startswith("mdone:"))
+async def cb_multi_done(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    fld = CATEGORIES[data["cat"]]["fields"][data["idx"]]
+    key = cb.data.split(":")[1]
+    if key != fld["key"] or cb.message.message_id != data.get("prompt_id") or fld["kind"] != "multi":
+        await cb.answer("Эта кнопка устарела")
+        return
+    value = multi_value(fld, data["values"], data.get("multi_sel") or [])
+    if value is None and not fld["optional"]:
+        await cb.answer("Отметь хотя бы один вариант", show_alert=True)
+        return
+    await cb.answer()
+    await accept_value(cb.message, state, value, via_callback=True)
+
+
 @dp.callback_query(Form.waiting, F.data.startswith("skip:"))
 async def cb_skip(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
@@ -2994,6 +3115,23 @@ async def on_text(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     fld = CATEGORIES[data["cat"]]["fields"][data["idx"]]
     kind = fld["kind"]
+    if kind == "multi":
+        if not data.get("other"):
+            await message.answer("Отметь варианты кнопками в сообщении выше 👆 и нажми «✔️ Готово»")
+            return
+        value = parse_value(fld, "text", message.text)
+        if value is None:
+            await message.answer("Не понял значение 🤔 Попробуй ещё раз.")
+            return
+        value = value[:40].replace(" + ", ", ")
+        selected = list(data.get("multi_sel") or [])
+        if value not in selected:
+            selected.append(value)
+        # Свой вариант добавлен к галочкам, возвращаемся к выбору новым сообщением
+        await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
+        await state.update_data(multi_sel=selected, other=False)
+        await ask(message, state, edit=False)
+        return
     if kind == "choice":
         if not data.get("other"):
             await message.answer("Выбери вариант кнопкой в сообщении выше 👆")
@@ -3043,15 +3181,56 @@ def db_snapshot():
     return data
 
 
-async def send_backup(bot, chat_id, caption):
-    name = f"warehouse_{now_dt().strftime('%Y-%m-%d_%H-%M')}.db"
-    await bot.send_document(chat_id, BufferedInputFile(db_snapshot(), filename=name), caption=caption)
+def backup_key(chat_id):
+    """В settings: id закреплённого сообщения с копией базы в этом чате (у каждого своё)."""
+    return f"backup_msg:{chat_id}"
+
+
+async def update_pinned_backup(bot, chat_id):
+    """Тихий режим (с 0.8): свежий файл базы заменяет файл в закреплённом сообщении.
+    Новых сообщений нет. Если сообщение удалили — присылает и закрепляет новое,
+    если открепили — закрепляет снова. Ошибки Telegram пробрасывает наверх."""
+    stamp = now_dt()
+    name = f"warehouse_{stamp.strftime('%Y-%m-%d_%H-%M')}.db"
+    caption = (f"💾 <b>База на {stamp.strftime('%d.%m.%Y %H:%M')}</b>\n"
+               f"Обновляется сама каждый день в {BACKUP_HOUR}:00.\n"
+               "Восстановить: пришли этот файл боту с подписью /restore")
+    file = BufferedInputFile(db_snapshot(), filename=name)
+    saved = get_setting_text(backup_key(chat_id))
+    if saved and saved.isdigit():
+        edited = False
+        try:
+            await bot.edit_message_media(
+                chat_id=chat_id, message_id=int(saved),
+                media=InputMediaDocument(media=file, caption=caption))
+            edited = True
+        except TelegramBadRequest as e:
+            # Сообщение удалили (или его уже нельзя менять) — делаем новое
+            logging.info("Закреплённая копия в чате %s недоступна (%s), создаю новую", chat_id, e)
+        if edited:
+            try:
+                chat = await bot.get_chat(chat_id)
+                pinned = getattr(chat, "pinned_message", None)
+                if pinned is None or pinned.message_id != int(saved):  # открепили — закрепляем снова
+                    await bot.pin_chat_message(chat_id, int(saved), disable_notification=True)
+            except TelegramBadRequest:
+                logging.warning("Не получилось проверить закрепление копии в чате %s", chat_id)
+            return
+    sent = await bot.send_document(chat_id, file, caption=caption, disable_notification=True)
+    set_setting(backup_key(chat_id), sent.message_id)
+    await bot.pin_chat_message(chat_id, sent.message_id, disable_notification=True)
+    # Telegram добавляет строку «бот закрепил сообщение» — это следующее сообщение, убираем его
+    try:
+        await bot.delete_message(chat_id, sent.message_id + 1)
+    except TelegramBadRequest:
+        pass
 
 
 BACKUP_TEXT = (
     "💾 <b>Резервная копия</b>\n\n"
     "Вся база (детали, сборки, история, настройки) — один файл.\n"
-    f"Бот сам присылает его владельцу каждый день в {BACKUP_HOUR}:00.\n\n"
+    "Он лежит в <b>закреплённом сообщении</b> вверху чата 📌 и каждый день в "
+    f"{BACKUP_HOUR}:00 тихо заменяется свежим — без новых сообщений.\n\n"
     "<b>Восстановить:</b> пришли сюда файл <code>.db</code> из копии, а в подписи к файлу "
     "напиши <code>/restore</code>. Текущая база перед заменой сохранится рядом."
 )
@@ -3061,19 +3240,31 @@ BACKUP_TEXT = (
 async def cb_backup_menu(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await show(cb.message, BACKUP_TEXT,
-               kb([[btn("📤 Прислать копию сейчас", "bksend")], [btn("⬅️ Назад", "home")]]), True)
+               kb([[btn("🔄 Обновить копию сейчас", "bksend")], [btn("⬅️ Назад", "home")]]), True)
     await cb.answer()
 
 
 @dp.callback_query(F.data == "bksend")
 async def cb_backup_send(cb: CallbackQuery, bot: Bot):
-    await cb.answer("Готовлю файл…")
-    await send_backup(bot, cb.message.chat.id, "💾 Резервная копия базы")
+    try:
+        await update_pinned_backup(bot, cb.message.chat.id)
+    except Exception:
+        logging.exception("Не получилось обновить копию базы")
+        await cb.answer("❌ Не получилось обновить копию. Попробуй ещё раз чуть позже.", show_alert=True)
+        return
+    await cb.answer("✅ Копия обновлена — она в закреплённом сообщении 📌")
 
 
 @dp.message(Command("backup"))
-async def cmd_backup(message: Message, bot: Bot):
-    await send_backup(bot, message.chat.id, "💾 Резервная копия базы")
+async def cmd_backup(message: Message, state: FSMContext, bot: Bot):
+    await state.clear()
+    try:
+        await update_pinned_backup(bot, message.chat.id)
+        text = "✅ Копия базы обновлена — она в закреплённом сообщении 📌"
+    except Exception:
+        logging.exception("Не получилось обновить копию базы")
+        text = "❌ Не получилось обновить копию базы. Попробуй ещё раз чуть позже."
+    await message.answer(text + "\n\n" + HOME_TEXT, reply_markup=main_menu())
 
 
 @dp.message(F.document, F.caption, F.caption.startswith("/restore"))
@@ -3099,34 +3290,57 @@ async def on_restore(message: Message, state: FSMContext, bot: Bot):
         return
     keep = DATA_DIR / f"warehouse.before-restore_{now_dt().strftime('%Y-%m-%d_%H-%M')}.db"
     keep.write_bytes(db_snapshot())
+    # Служебные отметки этого бота (где закреплённая копия, показана ли кнопка «Меню»)
+    # относятся к чатам, а не к складу: переносим их в восстановленную базу
+    with closing(db()) as conn:
+        chat_marks = [(r["key"], r["value"]) for r in conn.execute(
+            "SELECT key, value FROM settings WHERE key LIKE 'backup_msg:%' OR key LIKE 'menu_button:%'")]
     with closing(sqlite3.connect(incoming)) as src, closing(db()) as dst:
         src.backup(dst)
     incoming.unlink(missing_ok=True)
     init_db()  # если копия старой версии, добавит новые колонки
+    for key, value in chat_marks:
+        set_setting(key, value)
     _ICON_CACHE.clear()
     await message.answer(f"✅ База восстановлена: деталей в ней {parts}.\n"
                          f"Прежняя база сохранена в файл {keep.name}.")
     await message.answer(HOME_TEXT, reply_markup=main_menu())
 
 
+async def daily_backup_once(bot):
+    """Обновляет закреплённую копию у каждого пользователя. Если у кого-то не вышло,
+    пишет ему обычное сообщение (если и это не выходит — только в лог)."""
+    for chat_id in ALLOWED_IDS:
+        try:
+            await update_pinned_backup(bot, chat_id)
+        except Exception:
+            logging.exception("Не получилось обновить ежедневную копию в чате %s", chat_id)
+            try:
+                await bot.send_message(
+                    chat_id, "⚠️ Не получилось обновить ежедневную копию базы. "
+                             "Нажми «💾 Резервная копия» → «🔄 Обновить копию сейчас».")
+            except Exception:
+                logging.exception("Не получилось и предупредить чат %s", chat_id)
+
+
 async def daily_backup(bot):
-    """Раз в день присылает владельцу файл базы. Не дублирует после перезапуска."""
+    """Раз в день в BACKUP_HOUR обновляет закреплённые копии. Не дублирует после перезапуска."""
     while True:
         try:
             now = now_dt()
             today = now.date().isoformat()
-            if OWNER_ID and now.hour >= BACKUP_HOUR and get_setting_text("last_backup") != today:
-                await send_backup(bot, OWNER_ID, f"💾 Ежедневная копия базы · {day_text(today)}")
-                set_setting("last_backup", today)
+            if ALLOWED_IDS and now.hour >= BACKUP_HOUR and get_setting_text("last_backup") != today:
+                set_setting("last_backup", today)  # сразу: при ошибке не повторять каждые 10 минут
+                await daily_backup_once(bot)
         except Exception:
-            logging.exception("Не получилось отправить ежедневную копию")
+            logging.exception("Ошибка ежедневной копии")
         await asyncio.sleep(600)
 
 
 # Последний обработчик: ловит старые кнопки, которые уже ничего не делают
 @dp.callback_query()
 async def cb_unknown(cb: CallbackQuery):
-    await cb.answer("Кнопка устарела. Нажми /start", show_alert=True)
+    await cb.answer("Кнопка устарела. Нажми «📋 Меню» внизу", show_alert=True)
 
 
 # ---------------------------------------------------------------------------
@@ -3159,6 +3373,11 @@ async def main():
         print("ВНИМАНИЕ: OWNER_ID не задан, бот отвечает всем, кто его найдёт.")
     print(f"База: {DB_PATH}")
     bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    try:
+        await bot.set_my_commands(BOT_COMMANDS)  # список команд в меню Telegram (кнопка «/»)
+    except Exception:
+        logging.exception("Не получилось задать команды бота")
+    await announce_update(bot)
     backup_task = asyncio.create_task(daily_backup(bot))
     print("Бот запущен. Остановить: Ctrl+C")
     try:

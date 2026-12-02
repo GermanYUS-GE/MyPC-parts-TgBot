@@ -13,6 +13,7 @@ docs/PROJECT_CONTEXT.md
 docs/CHAT_HISTORY.md
 docs/PLAN_*.md
 gitignore
+tests_local/
 
 # Служебные файлы Python
 __pycache__/
