@@ -1,6 +1,6 @@
 """Telegram-бот: склад компьютерных комплектующих.
 
-Версия 0.8. Список изменений по версиям: CHANGELOG.md
+Версия 0.8.5. Список изменений по версиям: CHANGELOG.md
 
 Запуск:
     1. Один раз впиши BOT_TOKEN и OWNER_ID в файл .env рядом с main.py.
@@ -72,7 +72,7 @@ DB_PATH = DATA_DIR / "warehouse.db"
 # Автобэкап: раз в день в это время (по TZ_HOURS) бот тихо обновляет закреплённый файл базы
 BACKUP_HOUR = 23
 
-VERSION = "0.8"
+VERSION = "0.8.5"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -112,7 +112,8 @@ PSU_CERTS = ["Без сертификата", "80+ White", "80+ Bronze", "80+ Si
 def field(key, label, kind="text", options=None, unit="", optional=False, hint="",
           numeric=False, minimum=None, maximum=None, integer=False,
           options_fn=None, check=None, hint_fn=None, then=None,
-          when=None, unit_fn=None, default=None, hidden=False, reask=False, allow_other=True):
+          when=None, unit_fn=None, default=None, hidden=False, reask=False, allow_other=True,
+          short=None):
     """options_fn(values) -> список вариантов, зависящий от уже введённого.
     check(value, values) -> текст ошибки или None. then: зависимые поля,
     которые нужно перепроверить, если это поле изменили.
@@ -120,7 +121,8 @@ def field(key, label, kind="text", options=None, unit="", optional=False, hint="
     unit_fn(values) -> единица, зависящая от других полей (Вт или А у линии 12V).
     default: значение (или функция от values), если поле пропустили.
     hidden: не показывать строкой в карточке. reask: спросить заново, если изменили поле,
-    от которого это зависит. allow_other=False: у выбора нет кнопки «Другое»."""
+    от которого это зависит. allow_other=False: у выбора нет кнопки «Другое».
+    short: короткое название поля для строк внутри папки (с 0.8.5)."""
     return {
         "key": key, "label": label, "kind": kind, "options": options or [],
         "unit": unit, "optional": optional, "hint": hint, "numeric": numeric,
@@ -128,6 +130,7 @@ def field(key, label, kind="text", options=None, unit="", optional=False, hint="
         "options_fn": options_fn, "check": check, "hint_fn": hint_fn, "then": then or [],
         "when": when, "unit_fn": unit_fn, "default": default, "hidden": hidden,
         "reask": reask, "allow_other": allow_other,
+        "short": short or label.split(" (")[0].split(",")[0],
     }
 
 
@@ -232,7 +235,7 @@ CATEGORIES = {
             field("interface", "Подключение", "choice", ["SATA", "NVMe"]),
             field("count", "Количество", "choice", COUNTS, unit="шт", numeric=True, integer=True),
             field("health", "Состояние (здоровье)", "number", unit="%", optional=True,
-                  minimum=0, maximum=100, hint="Число от 0 до 100, например 87"),
+                  minimum=0, maximum=100, hint="Число от 0 до 100, например 87", short="Здоровье"),
             price_field(),
             field("notes", "Особенности", optional=True, hint="Например: есть битые сектора"),
         ],
@@ -251,7 +254,8 @@ CATEGORIES = {
                   unit="ГБ", numeric=True),
             field("count", "Количество", "choice", COUNTS, unit="шт", numeric=True, integer=True),
             field("state", "Состояние (как в CrystalDiskInfo)", "choice",
-                  ["Хорошо (Good)", "Тревога (Caution)", "Плохо (Bad)", "Неизвестно (Unknown)"]),
+                  ["Хорошо (Good)", "Тревога (Caution)", "Плохо (Bad)", "Неизвестно (Unknown)"],
+                  short="Состояние"),
             field("health", "Здоровье, %", "number", unit="%", optional=True,
                   minimum=0, maximum=100,
                   hint="Если CrystalDiskInfo показывает процент, например 100"),
@@ -357,6 +361,19 @@ CATEGORIES = {
             field("notes", "Особенности", optional=True, hint="Любые заметки"),
         ],
     },
+    "other": {
+        "icon": "🧰",
+        "title": "Прочее",
+        "plural": "Прочее",
+        "add": "Добавить прочее",
+        "list_hint": [],
+        "fields": [
+            field("name", "Название", hint="Например: Wi-Fi адаптер TP-Link, мышь, кабель HDMI"),
+            count_field(optional=True),
+            price_field(),
+            field("notes", "Особенности", optional=True, hint="Любые заметки"),
+        ],
+    },
 }
 
 # Группы: категория с "parent" показывается не в общем меню, а внутри группы
@@ -365,7 +382,7 @@ GROUPS = {
 }
 
 # Порядок кнопок в меню комплектующих ("group:..." открывает подменю)
-MENU = ["mb", "cpu", "cooler", "ram", "group:storage", "gpu", "psu", "case", "fan"]
+MENU = ["mb", "cpu", "cooler", "ram", "group:storage", "gpu", "psu", "case", "fan", "other"]
 
 # Категории, у которых в карточке считается общий объём (количество × объём)
 TOTAL_CATS = ("ram", "ssd", "hdd")
@@ -376,6 +393,7 @@ TOTAL_CATS = ("ram", "ssd", "hdd")
 EXPENSE_PRESETS = ["Провода"]
 
 # Сборки: порядок деталей. Этих категорий в сборке только по одной штуке.
+# «Прочее» (other) в сборках не участвует: только склад и отдельная продажа.
 BUILD_ORDER = ["mb", "cpu", "cooler", "ram", "ssd", "hdd", "gpu", "psu", "case", "fan"]
 SINGLE_SLOTS = ("mb", "cpu", "cooler", "psu", "case")
 
@@ -395,7 +413,7 @@ def db():
     return conn
 
 
-PART_COLS = "id, category, data, build_id, sold_price, sold_at, added_at"
+PART_COLS = "id, category, data, build_id, sold_price, sold_at, added_at, lot_id"
 
 
 def init_db():
@@ -418,6 +436,9 @@ def init_db():
         # added_at: дата поступления на склад "YYYY-MM-DD" (с 0.7; у старых деталей пусто)
         if "added_at" not in cols:
             conn.execute("ALTER TABLE parts ADD COLUMN added_at TEXT")
+        # lot_id: из какой «покупки целиком» деталь (с 0.8.5; у остальных пусто)
+        if "lot_id" not in cols:
+            conn.execute("ALTER TABLE parts ADD COLUMN lot_id INTEGER")
         # С 0.7 количество есть у всех категорий: старым записям без него ставим 1
         for row in conn.execute("SELECT id, category, data FROM parts").fetchall():
             cat = CATEGORIES.get(row["category"])
@@ -440,6 +461,14 @@ def init_db():
             "build_id INTEGER NOT NULL, "
             "label TEXT NOT NULL, "
             "amount REAL NOT NULL)"
+        )
+        # Покупки целиком (с 0.8.5): общая цена и дата, детали ссылаются через parts.lot_id
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS lots ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "price REAL NOT NULL, "
+            "day TEXT, "
+            "created_at TEXT)"
         )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS settings ("
@@ -472,7 +501,7 @@ def set_added_at(part_id, day):
 def _row_to_part(row):
     return {"id": row["id"], "cat": row["category"], "data": json.loads(row["data"]),
             "build_id": row["build_id"], "sold_price": row["sold_price"], "sold_at": row["sold_at"],
-            "added_at": row["added_at"]}
+            "added_at": row["added_at"], "lot_id": row["lot_id"]}
 
 
 def get_part(part_id):
@@ -652,7 +681,7 @@ def release_part(part_id):
     поступления), они сливаются в одну запись (количество и цена складываются).
     Возвращает id записи, где теперь лежит деталь."""
     with closing(db()) as conn, conn:
-        row = conn.execute("SELECT id, category, data, added_at FROM parts WHERE id = ?",
+        row = conn.execute("SELECT id, category, data, added_at, lot_id FROM parts WHERE id = ?",
                            (part_id,)).fetchone()
         if row is None:
             return None
@@ -663,8 +692,8 @@ def release_part(part_id):
         ident = identity(data)
         others = conn.execute(
             "SELECT id, data FROM parts WHERE category = ? AND id != ? "
-            "AND build_id IS NULL AND sold_price IS NULL AND added_at IS ?",
-            (row["category"], part_id, row["added_at"]),
+            "AND build_id IS NULL AND sold_price IS NULL AND added_at IS ? AND lot_id IS ?",
+            (row["category"], part_id, row["added_at"], row["lot_id"]),
         ).fetchall()
         for other in others:
             odata = json.loads(other["data"])
@@ -684,7 +713,7 @@ def release_part(part_id):
 def merge_in_build(build_id, part_id):
     """Одинаковые детали внутри одной сборки сливаются в одну строку (×N)."""
     with closing(db()) as conn, conn:
-        row = conn.execute("SELECT id, category, data, added_at FROM parts WHERE id = ?",
+        row = conn.execute("SELECT id, category, data, added_at, lot_id FROM parts WHERE id = ?",
                            (part_id,)).fetchone()
         if row is None:
             return part_id
@@ -693,8 +722,9 @@ def merge_in_build(build_id, part_id):
             return part_id
         ident = identity(data)
         others = conn.execute(
-            "SELECT id, data FROM parts WHERE category = ? AND build_id = ? AND id != ? AND added_at IS ?",
-            (row["category"], build_id, part_id, row["added_at"]),
+            "SELECT id, data FROM parts WHERE category = ? AND build_id = ? AND id != ? "
+            "AND added_at IS ? AND lot_id IS ?",
+            (row["category"], build_id, part_id, row["added_at"], row["lot_id"]),
         ).fetchall()
         for other in others:
             odata = json.loads(other["data"])
@@ -724,7 +754,8 @@ def split_part(part_id, take):
     Возвращает id новой записи или None."""
     with closing(db()) as conn, conn:
         row = conn.execute(
-            "SELECT category, data, added_at FROM parts WHERE id = ? AND build_id IS NULL AND sold_price IS NULL",
+            "SELECT category, data, added_at, lot_id FROM parts "
+            "WHERE id = ? AND build_id IS NULL AND sold_price IS NULL",
             (part_id,),
         ).fetchone()
         if row is None:
@@ -744,9 +775,59 @@ def split_part(part_id, take):
         data["count"] = count - take
         conn.execute("UPDATE parts SET data = ? WHERE id = ?",
                      (json.dumps(data, ensure_ascii=False), part_id))
-        cur = conn.execute("INSERT INTO parts (category, data, added_at) VALUES (?, ?, ?)",
-                           (row["category"], json.dumps(new, ensure_ascii=False), row["added_at"]))
+        cur = conn.execute("INSERT INTO parts (category, data, added_at, lot_id) VALUES (?, ?, ?, ?)",
+                           (row["category"], json.dumps(new, ensure_ascii=False), row["added_at"],
+                            row["lot_id"]))
         return cur.lastrowid
+
+
+def split_different(part_id, take, key, value, price=None):
+    """«Штуки отличаются» (с 0.8.5): `take` штук из записи получают другое значение поля `key`
+    и становятся отдельной записью. price: цена этих штук вместе (None — поровну по штукам);
+    остальные штуки дешевеют или дорожают на разницу, сумма партии не меняется.
+    Возвращает id записи с отличающимися штуками или None."""
+    part = get_part(part_id)
+    if part is None or part["build_id"] or part["sold_price"] is not None:
+        return None
+    total = part_price(part)
+    if price is not None and (total is None or not (0 < price < total)):
+        return None
+    new_id = split_part(part_id, take)
+    if new_id is None:
+        return None
+    data = dict(get_part(new_id)["data"])
+    if value is None:
+        data.pop(key, None)
+    else:
+        data[key] = value
+    data = apply_defaults(part["cat"], data)
+    if price is not None:
+        data["price"] = round(price, 2)
+        rest = dict(get_part(part_id)["data"])
+        rest["price"] = round(total - price, 2)
+        update_part(part_id, rest)
+    update_part(new_id, data)
+    return release_part(new_id)  # если такая запись уже есть (та же партия), сольются
+
+
+# --- покупки целиком (с 0.8.5) ---
+def get_lot(lot_id):
+    with closing(db()) as conn:
+        row = conn.execute("SELECT id, price, day, created_at FROM lots WHERE id = ?", (lot_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def save_lot(price, day, items):
+    """Записывает покупку и все её детали одной операцией. items: [(категория, data с ценой)].
+    Возвращает id покупки."""
+    with closing(db()) as conn, conn:
+        cur = conn.execute("INSERT INTO lots (price, day, created_at) VALUES (?, ?, ?)",
+                           (price, day, now_text()))
+        lot_id = cur.lastrowid
+        for cat_key, data in items:
+            conn.execute("INSERT INTO parts (category, data, added_at, lot_id) VALUES (?, ?, ?, ?)",
+                         (cat_key, json.dumps(data, ensure_ascii=False), day, lot_id))
+        return lot_id
 
 
 def delete_build(build_id):
@@ -1048,6 +1129,48 @@ def part_label(part, with_price=False):
     return name + (" · " + " · ".join(bits) if bits else "")
 
 
+# --- папки (с 0.8.5): записи одной модели (категория + название) в списке одной строкой ---
+def folder_key(part):
+    return part["cat"], str(part["data"].get("name", "")).strip().lower()
+
+
+def group_folders(parts):
+    """Записи, сгруппированные по модели, в прежнем порядке списка."""
+    groups = {}
+    for p in parts:
+        groups.setdefault(folder_key(p), []).append(p)
+    return list(groups.values())
+
+
+def folder_parts(part, parts=None):
+    """Свободные записи той же модели, что и эта деталь (её папка)."""
+    parts = list_parts(part["cat"]) if parts is None else parts
+    key = folder_key(part)
+    return [p for p in parts if folder_key(p) == key]
+
+
+def folder_label(group):
+    total = sum(part_count(p) for p in group)
+    return f"📂 {group[0]['data'].get('name', '—')} ×{total}"
+
+
+def diff_label(part, group, with_price=True):
+    """Строка внутри папки: количество и только то, чем записи отличаются друг от друга."""
+    bits = [f"×{part_count(part)}"]
+    for fld in CATEGORIES[part["cat"]]["fields"]:
+        key = fld["key"]
+        if key in ("name", "count", "price") or fld["hidden"]:
+            continue
+        seen = {json.dumps(p["data"].get(key), ensure_ascii=False, sort_keys=True) for p in group}
+        if len(seen) > 1:
+            bits.append(f"{fld['short']} {plain(fld, part['data'].get(key), part['data'])}")
+    if len({p.get("added_at") for p in group}) > 1:
+        bits.append(day_text(part["added_at"]) if part.get("added_at") else "без даты")
+    if with_price and part_price(part) is not None:
+        bits.append(money_text(part_price(part)))
+    return " · ".join(bits)
+
+
 def render_card(part):
     cat = CATEGORIES[part["cat"]]
     data = part["data"]
@@ -1068,6 +1191,9 @@ def render_card(part):
         lines.append(f"Всего: {total} ГБ ({count} × {size} ГБ)")
     added = part.get("added_at")
     lines.append(f"📅 Поступила: {day_text(added)}" if added else "📅 Дата поступления не указана")
+    lot = get_lot(part["lot_id"]) if part.get("lot_id") else None
+    if lot:
+        lines.append(f"🛒 Из покупки {day_text(lot['day'])} за {money_text(lot['price'])}")
     return "\n".join(lines)
 
 
@@ -1168,7 +1294,7 @@ def main_menu():
 
 
 def parts_menu():
-    rows = []
+    rows = [[btn("🛒 Покупка целиком", "lot")]]
     for item in MENU:
         if item.startswith("group:"):
             key = item.split(":")[1]
@@ -1182,7 +1308,7 @@ def parts_menu():
     return kb(rows)
 
 
-ICON_KEYS = ["mb", "cpu", "cooler", "ram", "storage", "ssd", "hdd", "gpu", "psu", "case", "fan"]
+ICON_KEYS = ["mb", "cpu", "cooler", "ram", "storage", "ssd", "hdd", "gpu", "psu", "case", "fan", "other"]
 
 
 def icon_title(key):
@@ -1211,15 +1337,19 @@ def group_menu(group_key):
 async def show_category(message, cat_key, edit):
     cat = CATEGORIES[cat_key]
     parts = list_parts(cat_key)
-    text = f"{ic(cat_key)} <b>{cat['plural']}</b>\nВ списке: {len(parts)}"
+    groups = group_folders(parts)
+    text = f"{ic(cat_key)} <b>{cat['plural']}</b>\nВ списке: {len(groups)}"
     in_builds = count_in_builds(cat_key)
     if in_builds:
         text += f"\nВ сборках: {in_builds}"
     if not parts:
         text += "\n\nПока ничего нет."
     rows = [[btn("➕ " + cat["add"], f"add:{cat_key}")]]
-    for part in parts:
-        rows.append([btn(part_label(part), f"view:{part['id']}")])
+    for group in groups:
+        if len(group) == 1:
+            rows.append([btn(part_label(group[0]), f"view:{group[0]['id']}")])
+        else:
+            rows.append([btn(folder_label(group), f"fold:{group[0]['id']}")])
     rows.append([btn("⬅️ Назад", back_target(cat_key))])
     await show(message, text, kb(rows), edit)
 
@@ -1258,16 +1388,20 @@ async def show_card(message, part_id, edit):
             ]
         await show(message, text, kb(rows), edit)
         return
-    rows = [
-        [btn("🛠 Начать сборку с этой детали", f"build:{part_id}")],
-        [btn("✏️ Изменить", f"edit:{part_id}"), btn("📅 Дата поступления", f"adate:{part_id}")],
-    ]
+    rows = []
+    if part["cat"] in BUILD_ORDER:  # «Прочее» в сборки не идёт
+        rows.append([btn("🛠 Начать сборку с этой детали", f"build:{part_id}")])
+    rows.append([btn("✏️ Изменить", f"edit:{part_id}"), btn("📅 Дата поступления", f"adate:{part_id}")])
     if part_count(part) > 1:
         rows.append([btn("💵 Продать", f"sell:{part_id}"), btn("✂️ Отделить", f"split:{part_id}")])
+        rows.append([btn("🔀 Штуки отличаются", f"diff:{part_id}")])
         rows.append([btn("🗑 Удалить", f"del:{part_id}")])
     else:
         rows.append([btn("💵 Продать", f"sell:{part_id}"), btn("🗑 Удалить", f"del:{part_id}")])
-    rows.append([btn("⬅️ К списку", f"cat:{part['cat']}")])
+    if len(folder_parts(part)) > 1:
+        rows.append([btn("⬅️ К папке", f"fold:{part_id}")])
+    else:
+        rows.append([btn("⬅️ К списку", f"cat:{part['cat']}")])
     await show(message, render_card(part), kb(rows), edit)
 
 
@@ -1571,7 +1705,44 @@ async def show_pick(message, cat_key, build_id=0):
         text += "\n\nСвободных деталей этой категории нет. Добавь их в разделе комплектующих."
     elif not fit:
         text += "\n\nПодходящих деталей нет."
-    rows = [[btn(part_label(p, with_price=True), f"{prefix}{p['id']}")] for p in fit]
+    rows = []
+    for group in group_folders(fit):
+        if len(group) == 1:
+            rows.append([btn(part_label(group[0], with_price=True), f"{prefix}{group[0]['id']}")])
+        else:
+            rows.append([btn(folder_label(group), f"bfold:{build_id}:{group[0]['id']}")])
+    rows.append([btn("⬅️ Назад", back)])
+    await show(message, text, kb(rows), True)
+
+
+async def show_folder(message, part_id, build_id=None):
+    """Папка: все записи одной модели. build_id=None — со склада, иначе выбор в сборку
+    (0 — новая сборка); в сборку показываются только подходящие записи."""
+    part = get_part(part_id)
+    if part is None or part["cat"] not in CATEGORIES:
+        await show(message, "Эта деталь не найдена (возможно, уже удалена).",
+                   kb([[btn("⬅️ К категориям", "parts")]]), True)
+        return
+    cat_key = part["cat"]
+    if build_id is None:
+        group = folder_parts(part)
+        prefix, back = "view:", f"cat:{cat_key}"
+        ask_text = "Выбери строку:"
+    else:
+        parts = build_parts(build_id) if build_id else []
+        group = [p for p in folder_parts(part) if incompatibility(p, parts) is None]
+        prefix, back = f"bsel:{build_id}:", f"bpick:{build_id}:{cat_key}"
+        ask_text = "Выбери строку для сборки:"
+    name = esc(str(part["data"].get("name", "—")))
+    if not group:
+        await show(message, f"📂 <b>{name}</b>\n\nСвободных штук этой модели не осталось.",
+                   kb([[btn("⬅️ Назад", back)]]), True)
+        return
+    total = sum(part_count(p) for p in group)
+    text = (f"📂 <b>{name}</b>\n<i>{CATEGORIES[cat_key]['plural']}</i>\n"
+            f"Всего: {total} шт., строк: {len(group)}\n\n{ask_text}\n"
+            "<i>В строке видно только то, чем штуки отличаются, и цену строки.</i>")
+    rows = [[btn(diff_label(p, group), f"{prefix}{p['id']}")] for p in group]
     rows.append([btn("⬅️ Назад", back)])
     await show(message, text, kb(rows), True)
 
@@ -1693,9 +1864,21 @@ class IconForm(StatesGroup):
     waiting = State()
 
 
+class DiffPrice(StatesGroup):
+    waiting = State()
+
+
+class LotForm(StatesGroup):
+    price = State()
+    day = State()
+    fix = State()
+
+
 SALE_FIELD = field("sale", "Цена продажи", "number", minimum=0)
 EXPENSE_FIELD = field("expense", "Сумма", "number")          # строго больше нуля
 OVERHEAD_FIELD = field("overhead", "Авто-расходы", "number", minimum=0)
+LOT_PRICE_FIELD = field("lot_price", "Цена покупки", "number")   # строго больше нуля
+LOT_FIX_FIELD = field("lot_fix", "Цена детали", "number", minimum=0)
 
 
 def multi_choices(fld, values, selected):
@@ -1720,11 +1903,21 @@ async def ask(message, state, edit):
     single = data.get("single", False)
     other = data.get("other", False)
 
-    if single:
+    mode = data.get("mode")
+    if mode == "diff":
+        head = (f"🔀 <b>Штуки отличаются:</b> {fld['label']}\n"
+                f"Для {data['diff_take']} шт. из {data['diff_count']}")
+        current = data["values"].get(key)
+        head += f"\nУ остальных: {fmt(fld, current, data['values'])}"
+    elif single:
         head = f"✏️ <b>Изменение:</b> {fld['label']}"
         current = data["values"].get(key)
         if current not in (None, ""):
             head += f"\nСейчас: {fmt(fld, current, data['values'])}"
+    elif mode == "lot":  # в покупке целиком цену у детали не спрашиваем
+        steps = [f for f in cat["fields"] if f["key"] != "price"]
+        step = sum(1 for f in cat["fields"][:data["idx"] + 1] if f["key"] != "price")
+        head = f"🛒 <b>Покупка целиком</b> · {ic(data['cat'])} {cat['title']}\nШаг {step} из {len(steps)}"
     else:
         head = f"{ic(data['cat'])} <b>{cat['add']}</b>\nШаг {data['idx'] + 1} из {len(cat['fields'])}"
 
@@ -1785,6 +1978,17 @@ async def ask(message, state, edit):
     await state.update_data(prompt_id=sent.message_id)
 
 
+def persist_single(chat_id, data, cat_key, values):
+    """Сохраняет изменённое поле: в деталь на складе или в деталь недописанной покупки."""
+    if data.get("mode") == "lotedit":
+        draft = load_draft(chat_id)
+        if draft and 0 <= data["lot_idx"] < len(draft["items"]):
+            draft["items"][data["lot_idx"]]["data"] = apply_defaults(cat_key, values)
+            save_draft(chat_id, draft)
+    else:
+        update_part(data["part_id"], apply_defaults(cat_key, values))
+
+
 async def accept_value(message, state, value, via_callback):
     """Запоминает ответ и переходит к следующему полю или сохраняет всё."""
     data = await state.get_data()
@@ -1799,6 +2003,17 @@ async def accept_value(message, state, value, via_callback):
     else:
         values[key] = value
 
+    mode = data.get("mode")
+    if mode == "diff":
+        if value == data["values"].get(key):
+            await message.answer("Такое значение уже у всей партии. Выбери или введи другое.")
+            await ask(message, state, edit=False)
+            return
+        await state.set_state(DiffPrice.waiting)
+        await state.update_data(diff_value=value)
+        await show_diff_price(message, state, edit=via_callback)
+        return
+
     if data.get("single"):
         # Если изменили поле, от которого зависят другие (ядра -> потоки, подсветка -> её тип),
         # зависимое поле убираем (если оно больше не нужно) или спрашиваем заново
@@ -1811,21 +2026,36 @@ async def accept_value(message, state, value, via_callback):
             broken = current is not None and dep["check"] and dep["check"](current, values)
             if broken or (dep["reask"] and value is not None):
                 values.pop(dep_key, None)
-                update_part(data["part_id"], apply_defaults(cat_key, values))
+                persist_single(message.chat.id, data, cat_key, values)
                 dep_idx = [f["key"] for f in fields].index(dep_key)
                 await state.update_data(values=values, idx=dep_idx, other=False)
                 await ask(message, state, edit=via_callback)
                 return
-        update_part(data["part_id"], apply_defaults(cat_key, values))
+        persist_single(message.chat.id, data, cat_key, values)
         await state.clear()
-        await show_card(message, data["part_id"], edit=via_callback)
+        if mode == "lotedit":
+            await show_lot_item(message, message.chat.id, data["lot_idx"], edit=via_callback)
+        else:
+            await show_card(message, data["part_id"], edit=via_callback)
         return
 
     next_idx = data["idx"] + 1
-    while next_idx < len(fields) and not field_active(fields[next_idx], values):
+    while next_idx < len(fields) and (not field_active(fields[next_idx], values)
+                                      or (mode == "lot" and fields[next_idx]["key"] == "price")):
         values.pop(fields[next_idx]["key"], None)  # вопрос не нужен (например, нет подсветки)
         next_idx += 1
     if next_idx >= len(fields):
+        if mode == "lot":
+            item = apply_defaults(cat_key, values)
+            draft = load_draft(message.chat.id)
+            await state.clear()
+            if draft is None:
+                await message.answer("Покупка уже сохранена или удалена. Открой «🛒 Покупка целиком» заново.")
+                return
+            draft["items"].append({"cat": cat_key, "data": item, "fixed": None})
+            save_draft(message.chat.id, draft)
+            await show_lot_added(message, draft, item, edit=via_callback)
+            return
         part_id = add_part(cat_key, apply_defaults(cat_key, values))
         await state.clear()
         await show_card(message, part_id, edit=via_callback)
@@ -2071,6 +2301,9 @@ async def add_to_build(cb, build_id, part_id, take=None):
         return
     parts = build_parts(build_id) if build_id else []
     cat = part["cat"]
+    if cat not in BUILD_ORDER:
+        await cb.answer(f"«{CATEGORIES[cat]['title']}» в сборки не добавляется", show_alert=True)
+        return
     if cat in SINGLE_SLOTS and any(p["cat"] == cat for p in parts):
         await cb.answer(f"В сборке уже есть: {CATEGORIES[cat]['title'].lower()}", show_alert=True)
         return
@@ -3160,12 +3393,781 @@ async def cb_cancel(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await state.clear()
     await cb.answer("Отменено")
-    if data.get("part_id"):
+    if data.get("mode") in ("lot", "lotedit"):
+        await show_lot(cb.message, cb.message.chat.id, edit=True)
+    elif data.get("part_id"):
         await show_card(cb.message, data["part_id"], edit=True)
     elif data.get("cat"):
         await show_category(cb.message, data["cat"], edit=True)
     else:
         await show(cb.message, HOME_TEXT, main_menu(), True)
+
+
+# ---------------------------------------------------------------------------
+# ПАПКИ (с 0.8.5): все записи одной модели. Открываются из списка склада и из выбора в сборку
+# ---------------------------------------------------------------------------
+@dp.callback_query(F.data.startswith("fold:"))
+async def cb_folder(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_folder(cb.message, int(cb.data.split(":")[1]))
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("bfold:"))
+async def cb_build_folder(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    _, build_id, part_id = cb.data.split(":")
+    build_id = int(build_id)
+    if build_id:
+        build = get_build(build_id)
+        if build is None:
+            await cb.answer("Кнопка устарела. Нажми «📋 Меню» внизу", show_alert=True)
+            return
+        if await build_sold_alert(cb, build):
+            return
+    await show_folder(cb.message, int(part_id), build_id)
+    await cb.answer()
+
+
+# ---------------------------------------------------------------------------
+# ШТУКИ ОТЛИЧАЮТСЯ (с 0.8.5): часть штук партии получает другое значение поля
+# и становится отдельной записью (в той же папке). Цену можно поправить только здесь.
+# ---------------------------------------------------------------------------
+def diff_fields(part):
+    """[(номер поля, поле)], которые могут отличаться у штук одной партии."""
+    out = []
+    for i, fld in enumerate(CATEGORIES[part["cat"]]["fields"]):
+        if fld["key"] in ("name", "count", "price") or fld["hidden"] or fld["then"]:
+            continue
+        if not field_active(fld, part["data"]):
+            continue
+        out.append((i, fld))
+    return out
+
+
+@dp.callback_query(F.data.startswith("diff:"))
+async def cb_diff(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    part_id = int(cb.data.split(":")[1])
+    part = await sellable_part(cb, part_id)
+    if part is None:
+        return
+    count = part_count(part)
+    if count < 2:
+        await cb.answer("Здесь всего 1 шт., отличаться нечему", show_alert=True)
+        return
+    rows = [[btn(f"{fld['label']}: {plain(fld, part['data'].get(fld['key']), part['data'])}",
+                 f"difff:{part_id}:{i}")] for i, fld in diff_fields(part)]
+    rows.append([btn("⬅️ Назад", f"view:{part_id}")])
+    await show(cb.message,
+               f"🔀 <b>Штуки отличаются: {esc(str(part['data'].get('name', '—')))}</b>\n"
+               f"На складе: {count} шт.\n\nЧем отличаются? Выбери характеристику.\n"
+               "<i>Отличающиеся штуки станут отдельной строкой в папке этой модели.</i>",
+               kb(rows), True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("difff:"))
+async def cb_diff_field(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    _, part_id, idx = cb.data.split(":")
+    part_id, idx = int(part_id), int(idx)
+    part = await sellable_part(cb, part_id)
+    if part is None:
+        return
+    if idx not in [i for i, _ in diff_fields(part)] or part_count(part) < 2:
+        await cb.answer("Кнопка устарела", show_alert=True)
+        return
+    count = part_count(part)
+    fld = CATEGORIES[part["cat"]]["fields"][idx]
+    buttons = [btn(str(n), f"diffq:{part_id}:{idx}:{n}") for n in range(1, min(count - 1, 12) + 1)]
+    rows = chunk(buttons, 4)
+    rows.append([btn("⬅️ Назад", f"diff:{part_id}")])
+    await show(cb.message,
+               f"🔀 <b>Штуки отличаются: {esc(str(part['data'].get('name', '—')))}</b>\n"
+               f"Характеристика: {fld['label']}\nНа складе: {count} шт.\n\n"
+               "Сколько штук отличаются?",
+               kb(rows), True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("diffq:"))
+async def cb_diff_quantity(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    _, part_id, idx, take = cb.data.split(":")
+    part_id, idx, take = int(part_id), int(idx), int(take)
+    part = await sellable_part(cb, part_id)
+    if part is None:
+        return
+    count = part_count(part)
+    if idx not in [i for i, _ in diff_fields(part)] or not (1 <= take < count):
+        await cb.answer("Кнопка устарела: количество изменилось", show_alert=True)
+        return
+    fld = CATEGORIES[part["cat"]]["fields"][idx]
+    current = part["data"].get(fld["key"])
+    await state.set_state(Form.waiting)
+    await state.update_data(
+        cat=part["cat"], idx=idx, values=dict(part["data"]), single=True, part_id=part_id,
+        other=False, mode="diff", diff_take=take, diff_count=count,
+        multi_sel=list(current) if fld["kind"] == "multi" and isinstance(current, list) else [],
+    )
+    await ask(cb.message, state, edit=True)
+    await cb.answer()
+
+
+async def show_diff_price(message, state, edit):
+    """Последний шаг: цена отличающихся штук (поровну или своя)."""
+    data = await state.get_data()
+    part = get_part(data["part_id"])
+    if part is None or part["build_id"] or part["sold_price"] is not None:
+        await state.clear()
+        await message.answer("Не получилось: деталь уже в сборке, продана или удалена.")
+        return
+    total = part_price(part)
+    if not total:  # цены нет или 0: делить нечего
+        await finish_diff(message, state, None, edit)
+        return
+    take, count = data["diff_take"], part_count(part)
+    fld = CATEGORIES[part["cat"]]["fields"][data["idx"]]
+    equal = round(total * take / count, 2)
+    together = "" if take == 1 else " вместе"
+    text = (f"🔀 <b>Штуки отличаются: {esc(str(part['data'].get('name', '—')))}</b>\n"
+            f"Партия: {count} шт. за {money_text(total)}\n"
+            f"Поровну — примерно {money_text(total / count)} за штуку\n\n"
+            f"Отличается: {take} шт. ({esc(fld['short'].lower())} "
+            f"{esc(plain(fld, data.get('diff_value'), data['values']))}) — {money_text(equal)}\n"
+            f"Остальные: {count - take} шт. — {money_text(round(total - equal, 2))}\n\n"
+            f"Можно оставить поровну или написать свою цену {take} шт.{together} "
+            f"(больше 0 и меньше {money_text(total)}). Остальные подешевеют или подорожают "
+            "на разницу, сумма партии не изменится.\n"
+            "<i>Это себестоимость, а не рыночная цена.</i>")
+    sent = await show(message, text, kb([
+        [btn("✅ Оставить поровну", "diffeq")],
+        [btn("❌ Отмена", "cancel")],
+    ]), edit)
+    await state.update_data(prompt_id=sent.message_id)
+
+
+async def finish_diff(message, state, price, edit):
+    data = await state.get_data()
+    await state.clear()
+    fld = CATEGORIES[data["cat"]]["fields"][data["idx"]]
+    new_id = split_different(data["part_id"], data["diff_take"], fld["key"], data.get("diff_value"), price)
+    if new_id is None:
+        await message.answer("Не получилось: количество или цена партии уже изменились. Попробуй ещё раз.")
+        await show_card(message, data["part_id"], edit=False)
+        return
+    await show_card(message, new_id, edit=edit)
+
+
+@dp.callback_query(DiffPrice.waiting, F.data == "diffeq")
+async def cb_diff_equal(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if cb.message.message_id != data.get("prompt_id"):
+        await cb.answer("Эта кнопка устарела")
+        return
+    await cb.answer("Готово")
+    await finish_diff(cb.message, state, None, edit=True)
+
+
+@dp.message(DiffPrice.waiting, F.text, ~F.text.startswith("/"))
+async def on_diff_price(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    part = get_part(data["part_id"])
+    total = part_price(part) if part else None
+    price = parse_value(LOT_PRICE_FIELD, "number", message.text)
+    if price is None or not total or price >= total:
+        limit = f" и меньше {money_text(total)}" if total else ""
+        await message.answer(f"Не понял цену 🤔 Напиши число больше 0{limit}.")
+        return
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
+    await finish_diff(message, state, price, edit=False)
+
+
+# ---------------------------------------------------------------------------
+# ПОКУПКА ЦЕЛИКОМ (с 0.8.5): общая цена + детали без цены; цена делится по весам
+# характеристик, часть цен можно вписать вручную (📌). Пока не нажато «Сохранить»,
+# покупка — черновик в settings (lot_draft:<chat_id>): переживает перезапуск бота.
+# ---------------------------------------------------------------------------
+LOT_CATS = BUILD_ORDER + ["other"]
+LOT_NOTE = "<i>Это себестоимость, а не рыночная цена.</i>"
+
+
+def draft_key(chat_id):
+    return f"lot_draft:{chat_id}"
+
+
+def load_draft(chat_id):
+    raw = get_setting_text(draft_key(chat_id))
+    if not raw:
+        return None
+    try:
+        draft = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(draft, dict) or not isinstance(draft.get("items"), list):
+        return None
+    return draft
+
+
+def save_draft(chat_id, draft):
+    set_setting(draft_key(chat_id), json.dumps(draft, ensure_ascii=False))
+
+
+def drop_draft(chat_id):
+    delete_setting(draft_key(chat_id))
+
+
+def _num(value, default):
+    return value if isinstance(value, (int, float)) and value > 0 else default
+
+
+def auto_weight(cat_key, data):
+    """Примерная «ценность» позиции для деления цены покупки (не цена, только пропорция)."""
+    count = int(_num(data.get("count"), 1))
+    name = str(data.get("name", "")).lower()
+    if cat_key == "gpu":
+        vram_type = str(data.get("vram_type", "")).upper()
+        type_k = {"GDDR7": 1.4, "GDDR6X": 1.4, "GDDR6": 1.2, "GDDR5X": 1.0, "HBM2": 1.0,
+                  "GDDR5": 0.85}.get(vram_type, 0.4)
+        name_k = 1.3 if "rtx" in name else (0.6 if re.search(r"\bgt\s?\d", name) else 1.0)
+        weight = (40 + _num(data.get("vram"), 2) * 15) * type_k * name_k
+    elif cat_key == "cpu":
+        weight = (_num(data.get("cores"), 2) * 8 + _num(data.get("threads"), 2) * 3
+                  + _num(data.get("freq"), 3) * 10)
+        socket_ = str(data.get("socket", "")).upper()
+        if socket_ in ("AM5", "LGA1700", "LGA1851"):
+            weight *= 1.6
+        elif socket_ in ("AM4", "LGA1200", "LGA1151", "LGA2066", "LGA2011-3"):
+            weight *= 1.2
+        elif socket_ in ("LGA775", "LGA1156", "LGA1155", "AM3", "AM3+"):
+            weight *= 0.5
+    elif cat_key == "mb":
+        ram_k = {"DDR5": 1.6, "DDR4": 1.2, "DDR3": 0.7, "DDR2": 0.4}.get(str(data.get("ram_type", "")), 1.0)
+        weight = 40 * ram_k + 5 * _num(data.get("m2"), 0)
+    elif cat_key == "ram":
+        per_gb = {"DDR5": 5, "DDR4": 3, "DDR3": 1.5, "DDR2": 0.7}.get(str(data.get("ram_type", "")), 2)
+        weight = _num(data.get("size"), 4) * per_gb + 3
+    elif cat_key == "ssd":
+        tb = _num(data.get("size"), 256) / 1000
+        nvme = str(data.get("interface", "")).strip().lower() == "nvme"
+        weight = (15 + tb * 30) if nvme else (10 + tb * 20)
+        health = data.get("health")
+        if isinstance(health, (int, float)):
+            weight *= max(0.3, health / 100)
+    elif cat_key == "hdd":
+        weight = 5 + _num(data.get("size"), 500) / 1000 * 8
+        state_ = str(data.get("state", ""))
+        if state_.startswith("Плохо"):
+            weight *= 0.3
+        elif state_.startswith("Тревога"):
+            weight *= 0.6
+    elif cat_key == "psu":
+        cert = str(data.get("cert", ""))
+        weight = _num(data.get("power"), 400) / 10
+        if any(x in cert for x in ("Gold", "Platinum", "Titanium")):
+            weight *= 1.3
+    elif cat_key == "cooler":
+        weight = 15 + 3 * _num(data.get("heatpipes"), 0) if data.get("ctype") == "Башенный" else 5
+    elif cat_key == "case":
+        weight = 20
+    elif cat_key == "fan":
+        weight = 3
+    else:  # «Прочее» и всё новое: небольшой одинаковый вес
+        weight = 5
+    return weight * count
+
+
+def lot_shares(price, items):
+    """(доли цены по позициям, текст проблемы или None). Вписанные (📌) цены не трогаются,
+    остаток делится по весам; доли целые, остаток от округления — самой дорогой."""
+    shares = [it["fixed"] if it.get("fixed") is not None else 0 for it in items]
+    fixed_sum = round(sum(shares), 2)
+    free = [i for i, it in enumerate(items) if it.get("fixed") is None]
+    rest = round(price - fixed_sum, 2)
+    if not free:
+        if items and abs(rest) > 0.001:
+            return shares, (f"Цены вписаны у всех деталей: вместе {money_text(fixed_sum)}, "
+                            f"а заплачено {money_text(price)} (разница {money_text(abs(rest))}). "
+                            "Поправь цены или подгони их пропорционально.")
+        return shares, None
+    if rest < 0:
+        return shares, (f"Вписанные цены вместе {money_text(fixed_sum)} — это больше, "
+                        f"чем заплачено за покупку ({money_text(price)}). Поправь их "
+                        "или впиши цены всем деталям и подгони пропорционально.")
+    weights = [auto_weight(items[i]["cat"], items[i]["data"]) for i in free]
+    total_w = sum(weights)
+    raw = [rest * w / total_w for w in weights] if total_w > 0 else [rest / len(free)] * len(free)
+    rounded = [round(x) for x in raw]
+    big = max(range(len(free)), key=lambda j: raw[j])
+    rounded[big] = round(rounded[big] + rest - sum(rounded), 2)
+    if rounded[big] < 0:  # очень маленький остаток: без округления до целых
+        rounded = [round(x, 2) for x in raw]
+        rounded[big] = round(rounded[big] + rest - sum(rounded), 2)
+    for j, i in enumerate(free):
+        shares[i] = rounded[j]
+    return shares, None
+
+
+def lot_fit(draft):
+    """«Подогнать пропорционально»: все вписанные цены × (цена покупки / их сумма)."""
+    items = draft["items"]
+    total = sum(it["fixed"] for it in items if it.get("fixed") is not None)
+    if total <= 0 or any(it.get("fixed") is None for it in items):
+        return False
+    price = draft["price"]
+    raw = [it["fixed"] * price / total for it in items]
+    rounded = [round(x) for x in raw]
+    big = max(range(len(items)), key=lambda j: raw[j])
+    rounded[big] = round(rounded[big] + price - sum(rounded), 2)
+    if rounded[big] < 0:
+        rounded = [round(x, 2) for x in raw]
+        rounded[big] = round(rounded[big] + price - sum(rounded), 2)
+    for it, value in zip(items, rounded):
+        it["fixed"] = value
+    return True
+
+
+def lot_item_title(item):
+    data = item["data"]
+    text = str(data.get("name", "—"))
+    count = data.get("count")
+    if isinstance(count, (int, float)) and count > 1:
+        text += f" ×{int(count)}"
+    return text
+
+
+def lot_head(draft):
+    return (f"🛒 <b>Покупка целиком</b> · {money_text(draft['price'])} · "
+            f"{day_text(draft.get('day')) if draft.get('day') else 'без даты'}")
+
+
+async def show_lot(message, chat_id, edit):
+    """Экран долей: детали покупки и сколько из цены приходится на каждую."""
+    draft = load_draft(chat_id)
+    if draft is None:
+        await show(message, "🛒 Недописанной покупки нет.",
+                   kb([[btn("🛒 Новая покупка целиком", "lotnew")], [btn("⬅️ Назад", "parts")]]), edit)
+        return
+    items = draft["items"]
+    shares, problem = lot_shares(draft["price"], items)
+    lines = [lot_head(draft), f"Деталей: {len(items)}", ""]
+    if not items:
+        lines.append("Пока нет ни одной детали. Нажми «➕ Деталь».")
+    rows = []
+    for i, (item, share) in enumerate(zip(items, shares)):
+        pin = "📌 " if item.get("fixed") is not None else ""
+        line = f"{i + 1}. {pin}{lot_item_title(item)} — {money_text(share)}"
+        lines.append(f"{ic(item['cat'])} {esc(line)}")
+        rows.append([btn(line, f"lotit:{i}")])
+    if items:
+        lines += ["", "Цена поделена по характеристикам. Нажми на деталь, чтобы вписать свою цену (📌): "
+                      "остаток бот поделит между остальными.", LOT_NOTE]
+    if problem:
+        lines += ["", f"⚠️ {esc(problem)}"]
+    rows.append([btn("➕ Деталь", "lotadd")])
+    if problem and all(it.get("fixed") is not None for it in items) and items:
+        rows.append([btn("⚖️ Подогнать пропорционально", "lotfit")])
+    rows.append([btn(f"💰 Цена покупки: {money_text(draft['price'])}", "lotp"),
+                 btn("📅 Дата", "lotd")])
+    if items:
+        rows.append([btn("✅ Сохранить на склад", "lotsave")])
+    rows.append([btn("🗑 Удалить черновик", "lotdel")])
+    rows.append([btn("⬅️ К категориям", "parts")])
+    await show(message, "\n".join(lines), kb(rows), edit)
+
+
+async def show_lot_added(message, draft, item, edit):
+    text = (f"{lot_head(draft)}\n\n✅ Добавлено: <b>{esc(lot_item_title({'data': item}))}</b>\n"
+            f"Деталей в покупке: {len(draft['items'])}")
+    await show(message, text, kb([
+        [btn("➕ Ещё деталь", "lotadd")],
+        [btn("✅ К распределению цены", "lotv")],
+    ]), edit)
+
+
+async def show_lot_item(message, chat_id, idx, edit):
+    draft = load_draft(chat_id)
+    if draft is None or not (0 <= idx < len(draft["items"])):
+        await show_lot(message, chat_id, edit)
+        return
+    item = draft["items"][idx]
+    shares, _ = lot_shares(draft["price"], draft["items"])
+    fake = {"cat": item["cat"], "data": dict(item["data"], price=shares[idx]),
+            "added_at": draft.get("day"), "lot_id": None}
+    fixed = item.get("fixed") is not None
+    text = (render_card(fake) + "\n\n"
+            + ("📌 Цена вписана вручную" if fixed else "⚖️ Цена посчитана по характеристикам")
+            + "\n" + LOT_NOTE)
+    rows = [[btn("📌 Вписать цену", f"lotfix:{idx}")]]
+    if fixed:
+        rows.append([btn("🧹 Снять вписанную цену", f"lotunfix:{idx}")])
+    rows.append([btn("✏️ Изменить характеристики", f"lotedit:{idx}")])
+    rows.append([btn("🗑 Убрать из покупки", f"lotrm:{idx}")])
+    rows.append([btn("⬅️ К покупке", "lotv")])
+    await show(message, text, kb(rows), edit)
+
+
+async def ask_lot_price(message, state, edit, editing):
+    await state.set_state(LotForm.price)
+    text = ("🛒 <b>Покупка целиком</b>\n\nСколько заплатил за всю покупку? Напиши число.\n"
+            "<i>Например: 400</i>")
+    back = "lotv" if editing else "parts"
+    sent = await show(message, text, kb([[btn("❌ Отмена", back)]]), edit)
+    await state.update_data(prompt_id=sent.message_id, lot_editing=editing)
+
+
+async def ask_lot_day(message, state, edit):
+    await state.set_state(LotForm.day)
+    today = now_dt().date()
+    data = await state.get_data()
+    sent = await show(message,
+                      "🛒 <b>Покупка целиком</b>\n\n📅 Когда купил? Выбери кнопкой или напиши дату, "
+                      "например <b>25.11.2026</b> или <b>25.11</b>.",
+                      kb([[btn("Сегодня", f"lotday:{today.isoformat()}"),
+                           btn("Вчера", f"lotday:{(today - timedelta(days=1)).isoformat()}")],
+                          [btn("❌ Отмена", "lotv" if data.get("lot_editing") else "parts")]]),
+                      edit)
+    await state.update_data(prompt_id=sent.message_id)
+
+
+async def show_lot_categories(message, edit):
+    buttons = [icon_btn(c, short_title(c), f"lotcat:{c}") for c in LOT_CATS]
+    rows = chunk(buttons, 2)
+    rows.append([btn("⬅️ К покупке", "lotv")])
+    await show(message, "🛒 <b>Покупка целиком</b>\n\nКакую деталь добавить?\n"
+                        "<i>Шаги обычные, только цену бот не спрашивает: она посчитается из общей.</i>",
+               kb(rows), edit)
+
+
+@dp.callback_query(F.data == "lot")
+async def cb_lot(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    draft = load_draft(cb.message.chat.id)
+    if draft is None:
+        await ask_lot_price(cb.message, state, edit=True, editing=False)
+    else:
+        await show(cb.message,
+                   f"{lot_head(draft)}\nДеталей: {len(draft['items'])}\n\n"
+                   "Есть недописанная покупка. Продолжить её или начать заново?",
+                   kb([[btn("▶️ Продолжить", "lotv")],
+                       [btn("🆕 Начать заново", "lotnew")],
+                       [btn("⬅️ Назад", "parts")]]), True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "lotnew")
+async def cb_lot_new(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    drop_draft(cb.message.chat.id)
+    await ask_lot_price(cb.message, state, edit=True, editing=False)
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "lotv")
+async def cb_lot_view(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_lot(cb.message, cb.message.chat.id, edit=True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "lotp")
+async def cb_lot_price_edit(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if load_draft(cb.message.chat.id) is None:
+        await show_lot(cb.message, cb.message.chat.id, edit=True)
+    else:
+        await ask_lot_price(cb.message, state, edit=True, editing=True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "lotd")
+async def cb_lot_day_edit(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if load_draft(cb.message.chat.id) is None:
+        await show_lot(cb.message, cb.message.chat.id, edit=True)
+    else:
+        await state.update_data(lot_editing=True)
+        await ask_lot_day(cb.message, state, edit=True)
+    await cb.answer()
+
+
+@dp.message(LotForm.price, F.text, ~F.text.startswith("/"))
+async def on_lot_price(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    price = parse_value(LOT_PRICE_FIELD, "number", message.text)
+    if price is None:
+        await message.answer("Не понял цену 🤔 Напиши число больше 0, например 400.")
+        return
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
+    if data.get("lot_editing"):
+        draft = load_draft(message.chat.id)
+        await state.clear()
+        if draft is not None:
+            draft["price"] = price
+            save_draft(message.chat.id, draft)
+        await show_lot(message, message.chat.id, edit=False)
+        return
+    await state.update_data(lot_price=price)
+    await ask_lot_day(message, state, edit=False)
+
+
+async def finish_lot_day(message, state, day, edit):
+    data = await state.get_data()
+    await state.clear()
+    chat_id = message.chat.id
+    if data.get("lot_editing"):
+        draft = load_draft(chat_id)
+        if draft is not None:
+            draft["day"] = day
+            save_draft(chat_id, draft)
+        await show_lot(message, chat_id, edit)
+        return
+    if data.get("lot_price") is None:
+        await show_lot(message, chat_id, edit)
+        return
+    save_draft(chat_id, {"price": data["lot_price"], "day": day, "items": []})
+    await show_lot_categories(message, edit)
+
+
+@dp.callback_query(LotForm.day, F.data.startswith("lotday:"))
+async def cb_lot_day(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    if cb.message.message_id != data.get("prompt_id"):
+        await cb.answer("Эта кнопка устарела")
+        return
+    await cb.answer()
+    await finish_lot_day(cb.message, state, cb.data.split(":")[1], edit=True)
+
+
+@dp.message(LotForm.day, F.text, ~F.text.startswith("/"))
+async def on_lot_day(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    day = parse_day(message.text)
+    if day is None or day.year < 2000:
+        await message.answer("Не понял дату 🤔 Напиши так: 25.11.2026 или 25.11")
+        return
+    if day > now_dt().date():
+        await message.answer("Эта дата ещё не наступила. Напиши другую.")
+        return
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
+    await finish_lot_day(message, state, day.isoformat(), edit=False)
+
+
+@dp.callback_query(F.data == "lotadd")
+async def cb_lot_add(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if load_draft(cb.message.chat.id) is None:
+        await show_lot(cb.message, cb.message.chat.id, edit=True)
+    else:
+        await show_lot_categories(cb.message, edit=True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("lotcat:"))
+async def cb_lot_category(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    cat_key = cb.data.split(":")[1]
+    if cat_key not in CATEGORIES or load_draft(cb.message.chat.id) is None:
+        await cb.answer("Кнопка устарела. Открой «🛒 Покупка целиком» заново", show_alert=True)
+        return
+    await state.set_state(Form.waiting)
+    await state.update_data(cat=cat_key, idx=0, values={}, single=False, part_id=None, other=False,
+                            mode="lot")
+    await ask(cb.message, state, edit=True)
+    await cb.answer()
+
+
+def lot_index(cb):
+    """Номер детали из кнопки и черновик; (None, None), если кнопка устарела."""
+    draft = load_draft(cb.message.chat.id)
+    idx = int(cb.data.split(":")[1])
+    if draft is None or not (0 <= idx < len(draft["items"])):
+        return None, None
+    return idx, draft
+
+
+@dp.callback_query(F.data.startswith("lotit:"))
+async def cb_lot_item(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    idx, draft = lot_index(cb)
+    if draft is None:
+        await cb.answer("Кнопка устарела", show_alert=True)
+        await show_lot(cb.message, cb.message.chat.id, edit=True)
+        return
+    await show_lot_item(cb.message, cb.message.chat.id, idx, edit=True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("lotfix:"))
+async def cb_lot_fix(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    idx, draft = lot_index(cb)
+    if draft is None:
+        await cb.answer("Кнопка устарела", show_alert=True)
+        return
+    item = draft["items"][idx]
+    shares, _ = lot_shares(draft["price"], draft["items"])
+    count = int(_num(item["data"].get("count"), 1))
+    whole = f" (все {count} шт. вместе)" if count > 1 else ""
+    await state.set_state(LotForm.fix)
+    sent = await show(cb.message,
+                      f"📌 <b>Цена: {esc(lot_item_title(item))}</b>\n"
+                      f"Сейчас: {money_text(shares[idx])}\n"
+                      f"Заплачено за покупку: {money_text(draft['price'])}\n\n"
+                      f"Сколько стоит эта позиция{whole}? Напиши число.\n"
+                      "Остаток бот поделит между деталями без вписанной цены. Если впишешь цены "
+                      "всем деталям, их можно будет подогнать под сумму покупки пропорционально.\n"
+                      + LOT_NOTE,
+                      kb([[btn("⬅️ Назад", f"lotit:{idx}")]]), True)
+    await state.update_data(lot_idx=idx, prompt_id=sent.message_id)
+    await cb.answer()
+
+
+@dp.message(LotForm.fix, F.text, ~F.text.startswith("/"))
+async def on_lot_fix(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    value = parse_value(LOT_FIX_FIELD, "number", message.text)
+    if value is None:
+        await message.answer("Не понял цену 🤔 Напиши число, например 150.")
+        return
+    draft = load_draft(message.chat.id)
+    idx = data.get("lot_idx")
+    if draft is None or idx is None or not (0 <= idx < len(draft["items"])):
+        await state.clear()
+        await show_lot(message, message.chat.id, edit=False)
+        return
+    # Сумма может и не сойтись (например, оценил все детали в 500 при покупке за 400):
+    # экран долей покажет разницу, а сохранить можно будет, только когда она уйдёт
+    draft["items"][idx]["fixed"] = value
+    save_draft(message.chat.id, draft)
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
+    await state.clear()
+    await show_lot(message, message.chat.id, edit=False)
+
+
+@dp.callback_query(F.data.startswith("lotunfix:"))
+async def cb_lot_unfix(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    idx, draft = lot_index(cb)
+    if draft is None:
+        await cb.answer("Кнопка устарела", show_alert=True)
+        return
+    draft["items"][idx]["fixed"] = None
+    save_draft(cb.message.chat.id, draft)
+    await cb.answer("Цена снова считается по характеристикам")
+    await show_lot_item(cb.message, cb.message.chat.id, idx, edit=True)
+
+
+@dp.callback_query(F.data.startswith("lotedit:"))
+async def cb_lot_edit(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    idx, draft = lot_index(cb)
+    if draft is None:
+        await cb.answer("Кнопка устарела", show_alert=True)
+        return
+    item = draft["items"][idx]
+    rows = []
+    for i, fld in enumerate(CATEGORIES[item["cat"]]["fields"]):
+        if fld["key"] == "price" or not field_active(fld, item["data"]):
+            continue
+        value = plain(fld, item["data"].get(fld["key"]), item["data"])
+        rows.append([btn(f"{fld['label']}: {value}", f"lotef:{idx}:{i}")])
+    rows.append([btn("⬅️ Назад", f"lotit:{idx}")])
+    await show(cb.message, "✏️ <b>Что изменить?</b>", kb(rows), True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("lotef:"))
+async def cb_lot_edit_field(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    idx, draft = lot_index(cb)
+    if draft is None:
+        await cb.answer("Кнопка устарела", show_alert=True)
+        return
+    item = draft["items"][idx]
+    fields = CATEGORIES[item["cat"]]["fields"]
+    fidx = int(cb.data.split(":")[2])
+    if not (0 <= fidx < len(fields)) or fields[fidx]["key"] == "price":
+        await cb.answer("Кнопка устарела", show_alert=True)
+        return
+    fld = fields[fidx]
+    current = item["data"].get(fld["key"])
+    await state.set_state(Form.waiting)
+    await state.update_data(
+        cat=item["cat"], idx=fidx, values=dict(item["data"]), single=True, part_id=None,
+        other=False, mode="lotedit", lot_idx=idx,
+        multi_sel=list(current) if fld["kind"] == "multi" and isinstance(current, list) else [],
+    )
+    await ask(cb.message, state, edit=True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("lotrm:"))
+async def cb_lot_remove(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    idx, draft = lot_index(cb)
+    if draft is None:
+        await cb.answer("Кнопка устарела", show_alert=True)
+        return
+    draft["items"].pop(idx)
+    save_draft(cb.message.chat.id, draft)
+    await cb.answer("Убрано из покупки")
+    await show_lot(cb.message, cb.message.chat.id, edit=True)
+
+
+@dp.callback_query(F.data == "lotfit")
+async def cb_lot_fit(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    draft = load_draft(cb.message.chat.id)
+    if draft is None or not lot_fit(draft):
+        await cb.answer("Подогнать нечего", show_alert=True)
+        await show_lot(cb.message, cb.message.chat.id, edit=True)
+        return
+    save_draft(cb.message.chat.id, draft)
+    await cb.answer("Цены подогнаны под сумму покупки")
+    await show_lot(cb.message, cb.message.chat.id, edit=True)
+
+
+@dp.callback_query(F.data == "lotsave")
+async def cb_lot_save(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    chat_id = cb.message.chat.id
+    draft = load_draft(chat_id)
+    if draft is None or not draft["items"]:
+        await cb.answer("В покупке нет деталей", show_alert=True)
+        return
+    shares, problem = lot_shares(draft["price"], draft["items"])
+    if problem:
+        await cb.answer(problem, show_alert=True)
+        return
+    items = [(it["cat"], dict(it["data"], price=share)) for it, share in zip(draft["items"], shares)]
+    save_lot(draft["price"], draft.get("day"), items)
+    drop_draft(chat_id)
+    lines = ["✅ <b>Покупка сохранена на склад</b>",
+             f"{money_text(draft['price'])} · "
+             f"{day_text(draft.get('day')) if draft.get('day') else 'без даты'} · деталей: {len(items)}", ""]
+    for (cat_key, data), it in zip(items, draft["items"]):
+        lines.append(f"{ic(cat_key)} {esc(lot_item_title(it))} — {money_text(data['price'])}")
+    await cb.answer("Сохранено")
+    await show(cb.message, "\n".join(lines),
+               kb([[btn("🧩 К категориям", "parts")], [btn("🏠 Главное меню", "home")]]), True)
+
+
+@dp.callback_query(F.data == "lotdel")
+async def cb_lot_delete(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show(cb.message, "Удалить недописанную покупку? На склад ничего не попадёт.",
+               kb([[btn("🗑 Да, удалить", "lotdelok"), btn("Отмена", "lotv")]]), True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "lotdelok")
+async def cb_lot_delete_ok(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    drop_draft(cb.message.chat.id)
+    await cb.answer("Черновик удалён")
+    await show(cb.message, PARTS_TEXT, parts_menu(), True)
 
 
 # ---------------------------------------------------------------------------
@@ -3290,11 +4292,12 @@ async def on_restore(message: Message, state: FSMContext, bot: Bot):
         return
     keep = DATA_DIR / f"warehouse.before-restore_{now_dt().strftime('%Y-%m-%d_%H-%M')}.db"
     keep.write_bytes(db_snapshot())
-    # Служебные отметки этого бота (где закреплённая копия, показана ли кнопка «Меню»)
+    # Служебные отметки этого бота (где закреплённая копия, показана ли кнопка «Меню», черновик покупки)
     # относятся к чатам, а не к складу: переносим их в восстановленную базу
     with closing(db()) as conn:
         chat_marks = [(r["key"], r["value"]) for r in conn.execute(
-            "SELECT key, value FROM settings WHERE key LIKE 'backup_msg:%' OR key LIKE 'menu_button:%'")]
+            "SELECT key, value FROM settings WHERE key LIKE 'backup_msg:%' OR key LIKE 'menu_button:%' "
+            "OR key LIKE 'lot_draft:%'")]
     with closing(sqlite3.connect(incoming)) as src, closing(db()) as dst:
         src.backup(dst)
     incoming.unlink(missing_ok=True)
