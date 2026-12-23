@@ -20,16 +20,19 @@ import sqlite3
 import sys
 from collections import defaultdict
 from contextlib import closing
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
+from aiogram.methods import EditMessageText, SendMessage
 from aiogram.types import (BotCommand, BufferedInputFile, CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, InputMediaDocument, KeyboardButton, Message,
                            ReplyKeyboardMarkup)
@@ -73,7 +76,7 @@ DB_PATH = DATA_DIR / "warehouse.db"
 # Автобэкап: раз в день в это время (по TZ_HOURS) бот тихо обновляет закреплённый файл базы
 BACKUP_HOUR = 23
 
-VERSION = "0.9"
+VERSION = "0.9.1"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -413,8 +416,13 @@ def short_title(cat_key):
 # БАЗА ДАННЫХ (SQLite). Одна таблица: у каждой детали есть id, категория
 # и JSON с её характеристиками. Новые поля можно добавлять без переделки базы.
 # ---------------------------------------------------------------------------
+# Тестовый режим (с 0.9.1): путь к временной копии базы для того, чьё сообщение сейчас обрабатывается.
+# None — обычная работа с основной базой. Ставит TestModeMiddleware, у каждого чата режим свой.
+TEST_DB = ContextVar("test_db", default=None)
+
+
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(TEST_DB.get() or DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -1105,7 +1113,8 @@ _ICON_CACHE = {}
 
 def icon_info(key):
     """(эмодзи-текст, id своего эмодзи или None) для категории или группы."""
-    if key not in _ICON_CACHE:
+    cached = (TEST_DB.get(), key)  # у тестовой копии свои иконки
+    if cached not in _ICON_CACHE:
         default = CATEGORIES[key]["icon"] if key in CATEGORIES else GROUPS[key]["icon"]
         emoji, custom_id = default, None
         raw = get_setting_text(f"icon:{key}")
@@ -1115,8 +1124,8 @@ def icon_info(key):
                 emoji, custom_id = saved.get("e") or default, saved.get("id")
             except (ValueError, AttributeError):
                 pass
-        _ICON_CACHE[key] = (emoji, custom_id)
-    return _ICON_CACHE[key]
+        _ICON_CACHE[cached] = (emoji, custom_id)
+    return _ICON_CACHE[cached]
 
 
 def set_icon(key, emoji, custom_id):
@@ -1125,7 +1134,7 @@ def set_icon(key, emoji, custom_id):
         delete_setting(f"icon:{key}")
     else:
         set_setting(f"icon:{key}", json.dumps({"e": emoji, "id": custom_id}, ensure_ascii=False))
-    _ICON_CACHE.pop(key, None)
+    _ICON_CACHE.pop((TEST_DB.get(), key), None)
 
 
 def ic(key):
@@ -1554,7 +1563,7 @@ PARTS_TEXT = "🧩 <b>Комплектующие</b>\n\nВыбери катег�
 
 
 def main_menu():
-    return kb([
+    return kb(([[btn("🚪 Выйти из теста", "testoff")]] if TEST_DB.get() else []) + [
         [btn("🧩 Комплектующие", "parts")],
         [btn("🛠 Сборки", "builds")],
         [btn("💰 Капитал", "cap")],
@@ -2378,6 +2387,99 @@ class OneAtATime(BaseMiddleware):
 dp = Dispatcher()
 dp.update.outer_middleware(OneAtATime())
 
+
+# --- тестовый режим (с 0.9.1) ------------------------------------------------
+# /test делает копию базы, и весь чат работает с ней, пока из режима не выйдут. При выходе копия удаляется.
+# Режим включён, пока есть файл копии, поэтому он переживает перезапуск бота.
+TEST_MARK = "T~"  # начало callback_data у кнопок из тестового режима: в обычном они не сработают
+TEST_HEADER = "🧪 <b>ТЕСТ</b> · <i>основная база не меняется</i>\n\n"
+
+
+def test_db_path(chat_id):
+    return DATA_DIR / f"test_mode_{chat_id}.db"
+
+
+def start_test(chat_id):
+    """Копирует основную базу. Файл появляется под своим именем только целиком."""
+    path = test_db_path(chat_id)
+    tmp = path.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    with closing(sqlite3.connect(DB_PATH)) as src, closing(sqlite3.connect(tmp)) as dst:
+        src.backup(dst)
+    tmp.replace(path)
+    return path
+
+
+def drop_test(chat_id):
+    path = test_db_path(chat_id)
+    for name in (path, Path(f"{path}-journal"), path.with_suffix(".tmp")):
+        name.unlink(missing_ok=True)
+    for key in [k for k in _ICON_CACHE if k[0] == path]:
+        del _ICON_CACHE[key]
+
+
+def upgrade_test_copies():
+    """После обновления бота: добавляет в оставшиеся тестовые копии новые таблицы и колонки."""
+    for path in DATA_DIR.glob("test_mode_*.db"):
+        token = TEST_DB.set(path)
+        try:
+            init_db()
+        except sqlite3.DatabaseError:
+            logging.exception("Тестовая копия %s испорчена, удаляю", path.name)
+            path.unlink(missing_ok=True)
+        finally:
+            TEST_DB.reset(token)
+
+
+class TestModeMiddleware(BaseMiddleware):
+    """Выбирает базу для каждого сообщения и кнопки: тестовую копию чата или основную."""
+    async def __call__(self, handler, event, data):
+        chat = data.get("event_chat")
+        path = test_db_path(chat.id) if chat else None
+        token = TEST_DB.set(path if path and path.exists() else None)
+        try:
+            return await handler(event, data)
+        finally:
+            TEST_DB.reset(token)
+
+
+class TestButtonsMiddleware(BaseMiddleware):
+    """Кнопки из теста не работают на основной базе, а обычные — в тесте: номера деталей там разные."""
+    async def __call__(self, handler, event, data):
+        marked, testing = (event.data or "").startswith(TEST_MARK), TEST_DB.get() is not None
+        if marked and not testing:
+            await event.answer("Эта кнопка из тестового режима, он уже закончен. Нажми «📋 Меню» внизу",
+                               show_alert=True)
+            return None
+        if testing and not marked:
+            await event.answer("Эта кнопка из обычного режима, а сейчас включён тест. "
+                               "Нажми «📋 Меню» внизу или выйди: /test", show_alert=True)
+            return None
+        if marked:
+            event = event.model_copy(update={"data": event.data[len(TEST_MARK):]})
+        return await handler(event, data)
+
+
+class TestLabelMiddleware(BaseRequestMiddleware):
+    """В тесте добавляет к каждому сообщению бота заголовок «ТЕСТ» и помечает кнопки."""
+    async def __call__(self, make_request, bot, method):
+        if TEST_DB.get() is not None:
+            changes = {}
+            if isinstance(method, (SendMessage, EditMessageText)) and method.text:
+                changes["text"] = TEST_HEADER + method.text
+            markup = getattr(method, "reply_markup", None)
+            if isinstance(markup, InlineKeyboardMarkup):
+                changes["reply_markup"] = InlineKeyboardMarkup(inline_keyboard=[
+                    [b.model_copy(update={"callback_data": TEST_MARK + b.callback_data}) if b.callback_data else b
+                     for b in row] for row in markup.inline_keyboard])
+            if changes:
+                method = method.model_copy(update=changes)
+        return await make_request(bot, method)
+
+
+dp.update.outer_middleware(TestModeMiddleware())
+dp.callback_query.outer_middleware(TestButtonsMiddleware())
+
 if ALLOWED_IDS:
     dp.message.filter(F.from_user.id.in_(ALLOWED_IDS))
     dp.callback_query.filter(F.from_user.id.in_(ALLOWED_IDS))
@@ -2392,6 +2494,7 @@ MENU_BUTTON_TEXT = f"Кнопка «{MENU_BUTTON}» внизу всегда от
 BOT_COMMANDS = [
     BotCommand(command="menu", description="Главное меню"),
     BotCommand(command="backup", description="Обновить копию базы"),
+    BotCommand(command="test", description="Тестовый режим: включить или выйти"),
     BotCommand(command="start", description="Перезапуск и кнопка «Меню»"),
 ]
 
@@ -2410,6 +2513,44 @@ async def cmd_menu(message: Message, state: FSMContext, bot: Bot):
     await state.clear()
     await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))  # недописанный вопрос
     await message.answer(HOME_TEXT, reply_markup=main_menu())
+
+
+async def finish_test(message, state):
+    await state.clear()
+    drop_test(message.chat.id)
+    TEST_DB.set(None)  # дальше в этом же ответе — уже основная база
+    await message.answer("✅ Тестовый режим закончен. Всё, что ты в нём сделал, удалено. "
+                         "Основная база осталась такой, какой была.")
+    await message.answer(HOME_TEXT, reply_markup=main_menu())
+
+
+@dp.message(Command("test"))
+async def cmd_test(message: Message, state: FSMContext, bot: Bot):
+    if TEST_DB.get() is not None:
+        await finish_test(message, state)
+        return
+    data = await state.get_data()
+    await state.clear()
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))  # недописанный вопрос
+    TEST_DB.set(start_test(message.chat.id))
+    await message.answer(
+        "Тестовый режим включён. Это копия твоей базы: добавляй, продавай и удаляй что угодно.\n\n"
+        "• Каждое сообщение теста начинается со слова ТЕСТ.\n"
+        "• <b>Настоящие покупки и продажи сюда не записывай:</b> при выходе всё удалится.\n"
+        "• Выйти: /test ещё раз или кнопка «🚪 Выйти из теста» в главном меню.")
+    await message.answer(HOME_TEXT, reply_markup=main_menu())
+
+
+@dp.callback_query(F.data == "testoff")
+async def cb_test_off(cb: CallbackQuery, state: FSMContext):
+    if TEST_DB.get() is None:
+        await cb.answer("Тестовый режим уже выключен")
+        return
+    await cb.answer()
+    await finish_test(cb.message, state)
+
+
+NO_BACKUP_IN_TEST = "В тестовом режиме копии базы отключены. Сначала выйди из него: /test"
 
 
 async def announce_update(bot):
@@ -4902,6 +5043,9 @@ BACKUP_TEXT = (
 
 @dp.callback_query(F.data == "bk")
 async def cb_backup_menu(cb: CallbackQuery, state: FSMContext):
+    if TEST_DB.get() is not None:
+        await cb.answer(NO_BACKUP_IN_TEST, show_alert=True)
+        return
     await state.clear()
     await show(cb.message, BACKUP_TEXT,
                kb([[btn("🔄 Обновить копию сейчас", "bksend")], [btn("⬅️ Назад", "home")]]), True)
@@ -4910,6 +5054,9 @@ async def cb_backup_menu(cb: CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data == "bksend")
 async def cb_backup_send(cb: CallbackQuery, bot: Bot):
+    if TEST_DB.get() is not None:
+        await cb.answer(NO_BACKUP_IN_TEST, show_alert=True)
+        return
     try:
         await update_pinned_backup(bot, cb.message.chat.id)
     except Exception:
@@ -4921,6 +5068,9 @@ async def cb_backup_send(cb: CallbackQuery, bot: Bot):
 
 @dp.message(Command("backup"))
 async def cmd_backup(message: Message, state: FSMContext, bot: Bot):
+    if TEST_DB.get() is not None:
+        await message.answer(NO_BACKUP_IN_TEST)
+        return
     await state.clear()
     try:
         await update_pinned_backup(bot, message.chat.id)
@@ -4933,6 +5083,9 @@ async def cmd_backup(message: Message, state: FSMContext, bot: Bot):
 
 @dp.message(F.document, F.caption, F.caption.startswith("/restore"))
 async def on_restore(message: Message, state: FSMContext, bot: Bot):
+    if TEST_DB.get() is not None:
+        await message.answer(NO_BACKUP_IN_TEST)
+        return
     await state.clear()
     if not OWNER_ID or message.from_user.id != OWNER_ID:
         await message.answer("Восстановить базу может только владелец бота (первый id в OWNER_ID).")
@@ -5038,10 +5191,12 @@ async def main():
     lock = ensure_single_instance()  # переменную не удалять: порт держится, пока она жива
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     init_db()
+    upgrade_test_copies()
     if not OWNER_ID:
         print("ВНИМАНИЕ: OWNER_ID не задан, бот отвечает всем, кто его найдёт.")
     print(f"База: {DB_PATH}")
     bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    bot.session.middleware(TestLabelMiddleware())
     try:
         await bot.set_my_commands(BOT_COMMANDS)  # список команд в меню Telegram (кнопка «/»)
     except Exception:
