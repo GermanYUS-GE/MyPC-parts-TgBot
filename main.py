@@ -11,6 +11,7 @@ import asyncio
 import html
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -72,7 +73,7 @@ DB_PATH = DATA_DIR / "warehouse.db"
 # Автобэкап: раз в день в это время (по TZ_HOURS) бот тихо обновляет закреплённый файл базы
 BACKUP_HOUR = 23
 
-VERSION = "0.8.5"
+VERSION = "0.9"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -83,6 +84,11 @@ CURRENCY = ""
 
 # Порт-«замок»: не даёт запустить две копии бота одновременно
 LOCK_PORT = 47653
+
+# Деньги и скорость (с 0.9): значения по умолчанию, меняются кнопками в «💰 Капитал»
+TARGET_MARGIN = 20   # целевая маржа в процентах для подсказки цены
+STALE_DAYS = 30      # через сколько дней деталь считается залежавшейся
+STALE_CHOICES = (14, 30, 60, 90)
 
 # Списки вариантов. Чтобы добавить сокет или тип памяти, просто допиши строку.
 SOCKETS = [
@@ -474,6 +480,26 @@ def init_db():
             "CREATE TABLE IF NOT EXISTS settings ("
             "key TEXT PRIMARY KEY, "
             "value TEXT NOT NULL)"
+        )
+        # Деньги (с 0.9): движения мимо торговли и капитал на начало каждого месяца
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS money ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "kind TEXT NOT NULL, "
+            "amount REAL NOT NULL, "
+            "delta REAL NOT NULL, "
+            "note TEXT NOT NULL DEFAULT '', "
+            "created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS capital_snaps ("
+            "month TEXT PRIMARY KEY, "
+            "day TEXT NOT NULL, "
+            "total REAL NOT NULL, "
+            "cash REAL NOT NULL, "
+            "stock REAL NOT NULL, "
+            "builds REAL NOT NULL, "
+            "money_id INTEGER NOT NULL)"
         )
         bcols = [r["name"] for r in conn.execute("PRAGMA table_info(builds)")]
         for col, kind in (("sold_price", "REAL"), ("sold_at", "TEXT"), ("cost", "REAL")):
@@ -911,6 +937,168 @@ def delete_setting(key):
         conn.execute("DELETE FROM settings WHERE key = ?", (key,))
 
 
+# --- деньги и капитал (с 0.9) ---
+# Деньги на руках не хранятся одним числом, а считаются: движения из таблицы money (стартовая сумма,
+# вложил, взял, поправил) + итог торговли по самой базе (trade_balance). Поэтому покупка, правка цены,
+# продажа и её отмена меняют деньги сами, отдельно ничего записывать не нужно.
+MONEY_OUTSIDE = ("in", "out", "fix")  # деньги пришли или ушли мимо торговли: в рост капитала не входят
+
+
+def assets():
+    """Что куплено и ещё не продано, по закупке, и итог всех продаж."""
+    with closing(db()) as conn:
+        parts = [_row_to_part(r) for r in conn.execute(f"SELECT {PART_COLS} FROM parts")]
+        builds = {r["id"]: r for r in conn.execute(f"SELECT {BUILD_COLS} FROM builds")}
+        expenses = conn.execute("SELECT build_id, amount FROM expenses").fetchall()
+    out = {"stock": 0.0, "stock_count": 0, "builds": 0.0, "sold_profit": 0.0, "no_price": 0,
+           "builds_count": sum(b["status"] != "sold" for b in builds.values())}
+    for b in builds.values():
+        if b["status"] == "sold":
+            out["sold_profit"] += (b["sold_price"] or 0) - (b["cost"] or 0)
+    for p in parts:
+        price = part_price(p) or 0
+        build = builds.get(p["build_id"]) if p["build_id"] else None
+        if build is not None and build["status"] == "sold":
+            continue  # уже учтена в себестоимости проданной сборки
+        if p["sold_price"] is not None:
+            out["sold_profit"] += p["sold_price"] - price
+            continue
+        if part_price(p) is None:
+            out["no_price"] += 1
+        if p["build_id"]:
+            out["builds"] += price
+        else:
+            out["stock"] += price
+            out["stock_count"] += part_count(p)
+    for e in expenses:
+        build = builds.get(e["build_id"])
+        if build is not None and build["status"] != "sold":
+            out["builds"] += e["amount"]
+    return out
+
+
+def trade_balance(a=None):
+    """Выручка минус всё потраченное на детали и сборки, за всё время."""
+    a = a or assets()
+    return round(a["sold_profit"] - a["stock"] - a["builds"], 2)
+
+
+def money_started():
+    with closing(db()) as conn:
+        return conn.execute("SELECT 1 FROM money WHERE kind = 'start'").fetchone() is not None
+
+
+def capital():
+    """Капитал сейчас: деньги + склад + сборки. None, если стартовая сумма ещё не введена."""
+    if not money_started():
+        return None
+    a = assets()
+    with closing(db()) as conn:
+        moves = conn.execute("SELECT COALESCE(SUM(delta), 0) FROM money").fetchone()[0]
+    a["cash"] = round(moves + trade_balance(a), 2)
+    a["total"] = round(a["cash"] + a["stock"] + a["builds"], 2)
+    return a
+
+
+def add_money(kind, amount, note="", delta=None):
+    """amount показывается в списке движений, delta реально меняет деньги (обычно это одно и то же)."""
+    with closing(db()) as conn, conn:
+        cur = conn.execute("INSERT INTO money (kind, amount, delta, note, created_at) VALUES (?, ?, ?, ?, ?)",
+                           (kind, round(amount, 2), round(amount if delta is None else delta, 2), note, now_text()))
+        return cur.lastrowid
+
+
+def start_money(cash):
+    """Стартовая сумма: всё купленное и проданное до этого момента в ней уже учтено."""
+    if money_started():
+        return False
+    add_money("start", cash, delta=cash - trade_balance())
+    ensure_snapshot()
+    return True
+
+
+def delete_keeping_cash(action, kind, note):
+    """Удаляет запись так, чтобы деньги на руках не изменились: они уже потрачены или получены.
+    kind: loss (деталь или расход пропали: капитал уменьшается) или hist (стёрли строку истории)."""
+    before = trade_balance()
+    action()
+    diff = round(before - trade_balance(), 2)
+    if diff and money_started():
+        add_money(kind, diff, note)
+
+
+def list_money(after=0, upto=None):
+    sql, args = "SELECT * FROM money WHERE id > ?", [after]
+    if upto is not None:
+        sql, args = sql + " AND id <= ?", args + [upto]
+    with closing(db()) as conn:
+        return [dict(r) for r in conn.execute(sql + " ORDER BY id DESC", args)]
+
+
+def list_snapshots():
+    with closing(db()) as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM capital_snaps ORDER BY month")]
+
+
+def ensure_snapshot():
+    """Раз в месяц запоминает капитал: от него считается рост. Повторный вызов ничего не делает."""
+    month = now_dt().strftime("%Y-%m")
+    snaps = list_snapshots()
+    if snaps and snaps[-1]["month"] >= month:
+        return
+    cap = capital()
+    if cap is None:
+        return
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO capital_snaps (month, day, total, cash, stock, builds, money_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, (SELECT COALESCE(MAX(id), 0) FROM money))",
+            (month, now_dt().date().isoformat(), cap["total"], cap["cash"],
+             round(cap["stock"], 2), round(cap["builds"], 2)))
+
+
+def capital_months():
+    """По месяцам: капитал в начале и в конце, вложено, взято, поправки и чистый рост."""
+    snaps, cap = list_snapshots(), capital()
+    out = []
+    for i, snap in enumerate(snaps):
+        nxt = snaps[i + 1] if i + 1 < len(snaps) else None
+        end = nxt["total"] if nxt else cap["total"]
+        moves = list_money(snap["money_id"], nxt["money_id"] if nxt else None)
+        sums = {k: round(sum(m["amount"] for m in moves if m["kind"] == k), 2) for k in MONEY_OUTSIDE}
+        out.append({"month": snap["month"], "day": snap["day"], "start": snap["total"], "end": end, **sums,
+                    "growth": round(end - snap["total"] - sum(sums.values()), 2)})
+    return out
+
+
+def lot_result(lot_id):
+    """Что стало с покупкой целиком: сколько вернулось, сколько ещё лежит.
+    У детали из проданной сборки выручка — её доля в цене сборки (по себестоимости)."""
+    with closing(db()) as conn:
+        parts = [_row_to_part(r) for r in
+                 conn.execute(f"SELECT {PART_COLS} FROM parts WHERE lot_id = ?", (lot_id,))]
+    out = {"revenue": 0.0, "sold_cost": 0.0, "left": 0.0, "left_count": 0, "sold_count": 0}
+    for p in parts:
+        price, build = part_price(p) or 0, get_build(p["build_id"]) if p["build_id"] else None
+        if build and build["status"] == "sold":
+            revenue = (build["sold_price"] or 0) * price / build["cost"] if build["cost"] else 0
+        elif p["sold_price"] is not None:
+            revenue = p["sold_price"]
+        else:
+            out["left"] += price
+            out["left_count"] += part_count(p)
+            continue
+        out["revenue"] += revenue
+        out["sold_cost"] += price
+        out["sold_count"] += part_count(p)
+    return {k: round(v, 2) for k, v in out.items()}
+
+
+def list_lots():
+    with closing(db()) as conn:
+        return [dict(r) for r in conn.execute("SELECT id, price, day FROM lots ORDER BY id DESC")]
+
+
 # --- иконки категорий: свои эмодзи хранятся в settings как icon:<категория> ---
 _ICON_CACHE = {}
 
@@ -1093,12 +1281,93 @@ def build_costs(build_id, parts=None):
     }
 
 
+# --- проценты и сроки (с 0.9) ---
+def pct(x, sign=False):
+    """33%, 3.8%, +12% (знак по желанию)."""
+    text = f"{x:.0f}" if abs(x) >= 10 else f"{x:.1f}".rstrip("0").rstrip(".")
+    if text in ("0", "-0"):
+        return "0%"
+    return ("+" if sign and x > 0 else "") + text + "%"
+
+
+def margin_text(cost, revenue):
+    """'Маржа 33% · наценка 50%'. На ноль не делим: вместо процента прочерк."""
+    margin = pct((revenue - cost) / revenue * 100) if revenue > 0 else "—"
+    markup = pct((revenue - cost) / cost * 100) if cost > 0 else "—"
+    return f"Маржа <b>{margin}</b> · наценка {markup}"
+
+
+def target_margin():
+    return get_setting_number("target_margin", TARGET_MARGIN)
+
+
+def target_price(cost):
+    """Цена под целевую маржу, целая, с округлением вверх."""
+    return math.ceil(round(cost / (1 - target_margin() / 100), 4))
+
+
+def price_hint(cost, count=1):
+    """Подсказка цены: минимум без убытка и цена под целевую маржу. Пусто, если закупка неизвестна."""
+    if not cost or cost <= 0:
+        return ""
+    goal = target_price(cost)
+    text = f"🎯 Без убытка: от {money_text(cost)} · при марже {pct(target_margin())}: <b>{money_text(goal)}</b>"
+    if count > 1:
+        text += f"\n     за штуку: от {money_text(cost / count)} · {money_text(goal / count)}"
+    return text
+
+
+def stale_days():
+    return int(get_setting_number("stale_days", STALE_DAYS))
+
+
+def days_between(start, end):
+    """Полных дней между датами ('YYYY-MM-DD' или со временем). None, если даты нет."""
+    try:
+        return max(0, (date.fromisoformat(str(end)[:10]) - date.fromisoformat(str(start)[:10])).days)
+    except ValueError:
+        return None
+
+
+def part_days(part):
+    """Сколько дней деталь лежит (или пролежала до продажи)."""
+    return days_between(part.get("added_at"), part.get("sold_at") or now_dt().date().isoformat())
+
+
+def build_days(build, parts):
+    """Средний срок по деталям сборки: дорогие детали весят больше. None, если дат нет."""
+    end = build["sold_at"] or now_dt().date().isoformat()
+    known = [(days_between(p["added_at"], end), part_price(p) or 0) for p in parts]
+    known = [(d, w) for d, w in known if d is not None]
+    if not known:
+        return None
+    weight = sum(w for _, w in known)
+    if not weight:
+        return round(sum(d for d, _ in known) / len(known))
+    return round(sum(d * w for d, w in known) / weight)
+
+
+def speed_lines(cost, sold_price, days, average=False):
+    """Срок продажи, прибыль в день и доходность в месяц."""
+    if days is None:
+        return []
+    if days == 0:
+        return ["⏱ Срок продажи: в тот же день"]
+    profit = sold_price - cost
+    lines = [f"⏱ Срок продажи: {days} дн." + (" (в среднем по деталям)" if average else "")]
+    speed = f"⚡ Прибыль в день: {profit_text(profit / days)}"
+    if cost > 0:
+        speed += f" · доходность {pct(profit / cost * 30 / days * 100, sign=True)} в месяц"
+    return lines + [speed]
+
+
 def sale_lines(cost, sold_price, sold_at):
-    """Три строки: себестоимость, цена продажи, прибыль."""
+    """Себестоимость, цена продажи, прибыль, маржа с наценкой."""
     return [
         f"💰 Себестоимость: {money_text(cost)}",
         f"💵 Продано за: {money_text(sold_price)}  ({date_text(sold_at)})",
         f"📈 Прибыль: <b>{profit_text(sold_price - cost)}</b>",
+        f"📊 {margin_text(cost, sold_price)}",
     ]
 
 
@@ -1288,6 +1557,7 @@ def main_menu():
     return kb([
         [btn("🧩 Комплектующие", "parts")],
         [btn("🛠 Сборки", "builds")],
+        [btn("💰 Капитал", "cap")],
         [btn("📜 История и статистика", "hist")],
         [btn("💾 Резервная копия", "bk")],
     ])
@@ -1362,7 +1632,9 @@ async def show_card(message, part_id, edit):
         return
     if part["sold_price"] is not None:  # проданная деталь: только просмотр
         cost = part_price(part) or 0
-        text = render_card(part) + "\n\n" + "\n".join(sale_lines(cost, part["sold_price"], part["sold_at"]))
+        text = render_card(part) + "\n\n" + "\n".join(
+            sale_lines(cost, part["sold_price"], part["sold_at"])
+            + speed_lines(cost, part["sold_price"], part_days(part)))
         if part_price(part) is None:
             text += "\n<i>Цена закупки не была указана, считается 0</i>"
         markup = kb([
@@ -1402,7 +1674,14 @@ async def show_card(message, part_id, edit):
         rows.append([btn("⬅️ К папке", f"fold:{part_id}")])
     else:
         rows.append([btn("⬅️ К списку", f"cat:{part['cat']}")])
-    await show(message, render_card(part), kb(rows), edit)
+    text = render_card(part)
+    days = part_days(part)
+    if days is not None:
+        text += f"\n{'🐌' if days >= stale_days() else '⏱'} На складе: {days} дн."
+    hint = price_hint(part_price(part), part_count(part))
+    if hint:
+        text += "\n\n" + hint
+    await show(message, text, kb(rows), edit)
 
 
 # ---------------------------------------------------------------------------
@@ -1609,8 +1888,11 @@ async def show_build(message, build_id, edit):
     lines.append("")
     if sold:
         lines += sale_lines(total, build["sold_price"] or 0, build["sold_at"])
+        lines += speed_lines(total, build["sold_price"] or 0, build_days(build, parts), average=True)
     else:
         lines.append(f"💰 <b>Себестоимость: {money_text(total)}</b>")
+        if price_hint(total):
+            lines.append(price_hint(total))
     if no_price:
         lines.append(f"<i>У деталей без цены ({no_price} шт.) считается 0</i>")
     if not sold:
@@ -1773,6 +2055,7 @@ def history_menu():
     return kb([
         [btn("🧩 История комплектующих", "hp")],
         [btn("🛠 История сборок", "hb")],
+        [btn("🛒 Покупки целиком", "lots")],
         [btn("📊 Статистика", "st")],
         [btn("⬅️ Назад", "home")],
     ])
@@ -1787,18 +2070,20 @@ def history_summary(items):
         f"Себестоимость: {money_text(cost)}",
         f"Выручка: {money_text(revenue)}",
         f"Прибыль: <b>{profit_text(revenue - cost)}</b>",
+        margin_text(cost, revenue),
     ]
 
 
 def history_label(name, cost, sold_price):
-    return f"{name} · {money_text(cost)} → {money_text(sold_price)} ({profit_text(sold_price - cost)})"
+    margin = f" · {pct((sold_price - cost) / sold_price * 100)}" if sold_price > 0 else ""
+    return f"{name} · {money_text(cost)} → {money_text(sold_price)} ({profit_text(sold_price - cost)}{margin})"
 
 
 async def show_history_parts(message, edit):
     parts = list_sold_parts()
     items = [(part_price(p) or 0, p["sold_price"]) for p in parts]
     text = "🧩 <b>История комплектующих</b>\n\n" + "\n".join(history_summary(items))
-    text += "\n\n<i>Кнопка: название · себестоимость → цена продажи (прибыль)</i>"
+    text += "\n\n<i>Кнопка: название · себестоимость → цена продажи (прибыль · маржа)</i>"
     if not parts:
         text = "🧩 <b>История комплектующих</b>\n\nПока ничего не продано."
     elif len(parts) > HISTORY_LIMIT:
@@ -1817,7 +2102,7 @@ async def show_history_builds(message, edit):
     builds = list_sold_builds()
     items = [((b["cost"] or 0), (b["sold_price"] or 0)) for b in builds]
     text = "🛠 <b>История сборок</b>\n\n" + "\n".join(history_summary(items))
-    text += "\n\n<i>Кнопка: название · себестоимость → цена продажи (прибыль)</i>"
+    text += "\n\n<i>Кнопка: название · себестоимость → цена продажи (прибыль · маржа)</i>"
     if not builds:
         text = "🛠 <b>История сборок</b>\n\nПока ни одна сборка не продана."
     elif len(builds) > HISTORY_LIMIT:
@@ -1865,6 +2150,10 @@ class IconForm(StatesGroup):
 
 
 class DiffPrice(StatesGroup):
+    waiting = State()
+
+
+class MoneyForm(StatesGroup):
     waiting = State()
 
 
@@ -2418,10 +2707,12 @@ async def cb_build_delete(cb: CallbackQuery):
     if await build_sold_alert(cb, build):
         return
     count = len(build_parts(build_id))
+    spent = sum(e["amount"] for e in list_expenses(build_id))
     await show(
         cb.message,
         f"Удалить сборку «{esc(build['name'])}»?\n"
-        f"Деталей в ней: {count}. Они вернутся в раздел комплектующих.",
+        f"Деталей в ней: {count}. Они вернутся в раздел комплектующих."
+        + (f"\nПрочие расходы ({money_text(spent)}) спишутся: эти деньги уже потрачены." if spent else ""),
         kb([[btn("🗑 Да, удалить", f"bdelok:{build_id}"), btn("Отмена", f"bld:{build_id}")]]),
         True,
     )
@@ -2431,9 +2722,13 @@ async def cb_build_delete(cb: CallbackQuery):
 @dp.callback_query(F.data.startswith("bdelok:"))
 async def cb_build_delete_ok(cb: CallbackQuery):
     build_id = int(cb.data.split(":")[1])
-    if await build_sold_alert(cb, get_build(build_id)):
+    build = get_build(build_id)
+    if build is None:
+        await cb.answer("Не найдено", show_alert=True)
         return
-    delete_build(build_id)
+    if await build_sold_alert(cb, build):
+        return
+    delete_keeping_cash(lambda: delete_build(build_id), "loss", f"расходы сборки «{build['name']}»")
     await cb.answer("Сборка удалена, детали вернулись")
     await show_builds(cb.message, edit=True)
 
@@ -2478,13 +2773,15 @@ async def ask_sale_price(cb, state, kind, item_id, name, cost, back, take=None):
     await state.set_state(Sale.waiting)
     await state.update_data(kind=kind, item_id=item_id, take=take, cost=cost, back=back,
                             prompt_id=cb.message.message_id)
+    hint = price_hint(cost, take or 1)
+    hint = f"\n{hint}" if hint else ""
     if take and take > 1:
         text = (f"💵 <b>Продажа: {esc(name)} ×{take}</b>\n"
-                f"Себестоимость {take} шт.: {money_text(cost)}\n\n"
+                f"Себестоимость {take} шт.: {money_text(cost)}{hint}\n\n"
                 f"За сколько продал все {take} шт. вместе? Напиши общую сумму.\n<i>Например: 250</i>")
     else:
         text = (f"💵 <b>Продажа: {esc(name)}</b>\n"
-                f"Себестоимость: {money_text(cost)}\n\n"
+                f"Себестоимость: {money_text(cost)}{hint}\n\n"
                 "За сколько продал? Напиши число.\n<i>Например: 250</i>")
     await show(cb.message, text, kb([[btn("❌ Отмена", back)]]), True)
     await cb.answer()
@@ -2777,7 +3074,8 @@ async def cb_history_delete(cb: CallbackQuery):
     name = esc(str(part["data"].get("name", "—")))
     await show(
         cb.message,
-        f"Стереть «{name}» из истории?\nДеталь исчезнет совсем, и из итогов тоже. Это нельзя отменить.",
+        f"Стереть «{name}» из истории?\nДеталь исчезнет совсем, и из итогов тоже. Это нельзя отменить."
+        "\n<i>Деньги на руках не изменятся. Если продажи не было, сначала отмени её.</i>",
         kb([[btn("🗑 Да, стереть", f"hdelok:{part_id}"), btn("Отмена", f"view:{part_id}")]]),
         True,
     )
@@ -2791,7 +3089,7 @@ async def cb_history_delete_ok(cb: CallbackQuery):
     if part is None or part["sold_price"] is None:
         await cb.answer("Не найдено", show_alert=True)
         return
-    delete_part(part_id)
+    delete_keeping_cash(lambda: delete_part(part_id), "hist", "")
     await cb.answer("Стёрто")
     await show_history_parts(cb.message, edit=True)
 
@@ -2808,7 +3106,8 @@ async def cb_history_build_delete(cb: CallbackQuery):
         cb.message,
         f"Стереть «{esc(build['name'])}» из истории?\n"
         f"Сборка и все её детали ({count} шт.) исчезнут совсем, и из итогов тоже. "
-        "Это нельзя отменить.",
+        "Это нельзя отменить."
+        "\n<i>Деньги на руках не изменятся. Если продажи не было, сначала отмени её.</i>",
         kb([[btn("🗑 Да, стереть", f"bhdelok:{build_id}"), btn("Отмена", f"bld:{build_id}")]]),
         True,
     )
@@ -2822,7 +3121,7 @@ async def cb_history_build_delete_ok(cb: CallbackQuery):
     if build is None or build["status"] != "sold":
         await cb.answer("Не найдено", show_alert=True)
         return
-    delete_sold_build(build_id)
+    delete_keeping_cash(lambda: delete_sold_build(build_id), "hist", "")
     await cb.answer("Стёрто")
     await show_history_builds(cb.message, edit=True)
 
@@ -3052,6 +3351,15 @@ def sales_in(start, end):
     return b_items, p_items
 
 
+def sale_days_in(start, end):
+    """Сроки продаж за период в днях (только где известна дата поступления)."""
+    a, b = start.isoformat(), end.isoformat()
+    days = [part_days(p) for p in list_sold_parts() if a <= str(p["sold_at"])[:10] <= b]
+    days += [build_days(x, build_parts(x["id"])) for x in list_sold_builds()
+             if a <= str(x["sold_at"])[:10] <= b]
+    return [d for d in days if d is not None]
+
+
 def first_sale_day():
     with closing(db()) as conn:
         r1 = conn.execute("SELECT MIN(substr(sold_at, 1, 10)) FROM builds WHERE status = 'sold'").fetchone()[0]
@@ -3068,7 +3376,7 @@ def stat_block(title, items):
         f"{title}: продано {len(items)}",
         f"   Выручка {money_text(revenue)} · себестоимость {money_text(cost)} · "
         f"прибыль <b>{profit_text(revenue - cost)}</b>",
-    ]
+    ] + ([f"   {margin_text(cost, revenue)}"] if items else [])
 
 
 def period_title(mode, start, end):
@@ -3110,7 +3418,11 @@ async def show_stats(message, mode, anchor, edit):
             f"Выручка: {money_text(revenue)}",
             f"Себестоимость: {money_text(cost)}",
             f"Прибыль: <b>{profit_text(revenue - cost)}</b>",
+            margin_text(cost, revenue),
         ]
+        days = sale_days_in(start, end)
+        if days:
+            lines.append(f"⏱ Средний срок продажи: {round(sum(days) / len(days))} дн.")
 
     rows = []
     if mode in ("m", "w"):
@@ -3190,6 +3502,21 @@ async def cb_delete(cb: CallbackQuery):
     if await part_in_build_alert(cb, part):
         return
     name = esc(str(part["data"].get("name", "—")))
+    price = part_price(part)
+    if price and money_started():  # от причины зависит, вернутся ли деньги
+        await show(
+            cb.message,
+            f"Удалить «{name}»? Это действие нельзя отменить.\n\n"
+            f"Закупка: {money_text(price)}. Что с деньгами?\n"
+            "• <b>Записал по ошибке</b>: покупки не было, деньги вернутся на руки.\n"
+            "• <b>Сломалась или потерялась</b>: деньги потрачены, капитал уменьшится.",
+            kb([[btn("↩️ Записал по ошибке", f"delok:{part_id}")],
+                [btn("💥 Сломалась или потерялась", f"delloss:{part_id}")],
+                [btn("Отмена", f"view:{part_id}")]]),
+            True,
+        )
+        await cb.answer()
+        return
     await show(
         cb.message,
         f"Удалить «{name}»?\nЭто действие нельзя отменить.",
@@ -3199,13 +3526,16 @@ async def cb_delete(cb: CallbackQuery):
     await cb.answer()
 
 
-@dp.callback_query(F.data.startswith("delok:"))
+@dp.callback_query(F.data.startswith("delok:") | F.data.startswith("delloss:"))
 async def cb_delete_ok(cb: CallbackQuery):
     part_id = int(cb.data.split(":")[1])
     part = get_part(part_id)
     if await part_in_build_alert(cb, part):
         return
-    delete_part(part_id)
+    if part and cb.data.startswith("delloss:"):
+        delete_keeping_cash(lambda: delete_part(part_id), "loss", str(part["data"].get("name", "—")))
+    else:
+        delete_part(part_id)
     await cb.answer("Удалено")
     if part and part["cat"] in CATEGORIES:
         await show_category(cb.message, part["cat"], edit=True)
@@ -4171,6 +4501,338 @@ async def cb_lot_delete_ok(cb: CallbackQuery, state: FSMContext):
 
 
 # ---------------------------------------------------------------------------
+# КАПИТАЛ (с 0.9): деньги, склад, сборки, рост по месяцам, залежавшееся, целевая маржа
+# ---------------------------------------------------------------------------
+MONEY_FIELD = field("money", "Сумма", "number", minimum=0)
+MARGIN_FIELD = field("margin", "Целевая маржа", "number", minimum=1, maximum=90)
+MONEY_KINDS = {"start": "🏁 Стартовая сумма", "in": "➕ Вложил", "out": "➖ Взял из бизнеса",
+               "fix": "✏️ Поправка", "loss": "💥 Списано"}
+MONEY_RE = re.compile(r"(\d{1,3}(?: \d{3})+|\d+)([.,]\d{1,2})?(?:\s+(.*))?", re.S)
+MONEY_LIMIT = 20  # сколько последних движений показывать
+
+
+def parse_money(text):
+    """'200', '1 500' или '200 на ремонт' -> (сумма, заметка). None, если не подошло."""
+    match = MONEY_RE.fullmatch(text.strip().replace("\u00a0", " "))
+    if not match:
+        return None
+    whole, cents, note = match.groups()
+    amount = float(whole.replace(" ", "") + (cents or "").replace(",", "."))
+    return amount, " ".join((note or "").split())[:60]
+
+
+def month_title(month):
+    year, number = month.split("-")
+    return f"{MONTHS[int(number) - 1].capitalize()} {year}"
+
+
+def growth_text(row):
+    text = profit_text(row["growth"]) or "0"
+    if row["start"] > 0:
+        text += f" ({pct(row['growth'] / row['start'] * 100, sign=True)})"
+    return text
+
+
+def outside_text(row):
+    bits = []
+    if row["in"]:
+        bits.append(f"вложено {money_text(row['in'])}")
+    if row["out"]:
+        bits.append(f"взято {money_text(-row['out'])}")
+    if row["fix"]:
+        bits.append(f"поправки {profit_text(row['fix'])}")
+    return " · ".join(bits)
+
+
+async def show_capital(message, edit):
+    ensure_snapshot()
+    cap = capital()
+    a = cap or assets()
+    stock = f"🧩 Склад по закупке: {money_text(a['stock'])} ({a['stock_count']} шт.)"
+    builds = f"🛠 Сборки, детали и расходы: {money_text(a['builds'])} ({a['builds_count']} шт.)"
+    if cap is None:
+        lines = ["💰 <b>Капитал</b>", "", stock, builds, "",
+                 "Чтобы считать капитал, один раз введи, сколько денег у бизнеса на руках сейчас. "
+                 "Дальше бот сам вычтет новые покупки и расходы и прибавит продажи."]
+        rows = [[btn("▶️ Ввести деньги на руках", "capm:start")]]
+    else:
+        lines = [f"💰 <b>Капитал: {money_text(cap['total'])}</b>", "",
+                 f"💵 Деньги на руках: <b>{money_text(cap['cash'])}</b>", stock, builds]
+        if cap["cash"] < 0:
+            lines.append("⚠️ Денег меньше нуля: пересчитай и нажми «✏️ Поправить сумму» "
+                         "или запиши вложение.")
+        month = capital_months()[-1]
+        lines += ["", f"📈 {month_title(month['month'])}, рост с {day_text(month['day'])}: "
+                      f"<b>{growth_text(month)}</b>"]
+        if outside_text(month):
+            lines.append(f"<i>Отдельно от роста: {outside_text(month)}</i>")
+        rows = [
+            [btn("➖ Взять из бизнеса", "capm:out"), btn("➕ Вложить", "capm:in")],
+            [btn("✏️ Поправить сумму", "capm:fix")],
+            [btn("📒 Движения денег", "capl"), btn("📆 По месяцам", "caph")],
+        ]
+    if a["no_price"]:
+        lines.append(f"<i>Записей без цены закупки: {a['no_price']}, считаются за 0</i>")
+    rows.append([btn(f"🐌 Залежалось (от {stale_days()} дн.)", "stale")])
+    rows.append([btn(f"🎯 Целевая маржа: {pct(target_margin())}", "capm:margin")])
+    rows.append([btn("⬅️ Назад", "home")])
+    await show(message, "\n".join(lines), kb(rows), edit)
+
+
+@dp.callback_query(F.data == "cap")
+async def cb_capital(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_capital(cb.message, edit=True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("capm:"))
+async def cb_money_ask(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    kind = cb.data.split(":")[1]
+    cap = capital()
+    if kind != "margin" and (kind == "start") != (cap is None):
+        await cb.answer("Кнопка устарела", show_alert=True)
+        await show_capital(cb.message, edit=True)
+        return
+    cash = f"Сейчас на руках: {money_text(cap['cash'])}\n\n" if cap else ""
+    note = "Можно сразу с пометкой.\n<i>Например: 200 на ремонт машины</i>"
+    text = {
+        "start": "🏁 <b>Деньги на руках</b>\n\nСколько денег у бизнеса сейчас, без стоимости деталей? "
+                 "Напиши число (0 тоже можно).\n<i>Например: 1200</i>",
+        "out": f"➖ <b>Взять из бизнеса</b>\n{cash}Сколько взял на личное? {note}",
+        "in": f"➕ <b>Вложить в бизнес</b>\n{cash}Сколько вложил своих? {note}",
+        "fix": f"✏️ <b>Поправить сумму</b>\n{cash}Сколько денег на руках на самом деле? "
+               "Разницу бот запишет как поправку.\n<i>Например, если добавил деталь, "
+               "которую купил ещё до начала учёта денег.</i>",
+        "margin": f"🎯 <b>Целевая маржа</b>\nСейчас: {pct(target_margin())}\n\n"
+                  "Под неё бот подсказывает цену продажи. Маржа — доля прибыли в цене: "
+                  "купил за 50, продал за 75, маржа 33%.\nНапиши процент от 1 до 90.",
+    }.get(kind)
+    if text is None:
+        await cb.answer("Кнопка устарела", show_alert=True)
+        return
+    await state.set_state(MoneyForm.waiting)
+    await state.update_data(kind=kind, prompt_id=cb.message.message_id)
+    await show(cb.message, text, kb([[btn("❌ Отмена", "cap")]]), True)
+    await cb.answer()
+
+
+@dp.message(MoneyForm.waiting, F.text, ~F.text.startswith("/"))
+async def on_money(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    kind = data["kind"]
+    if kind == "margin":
+        value = parse_value(MARGIN_FIELD, "number", message.text.replace("%", ""))
+        if value is None:
+            await message.answer("Напиши процент от 1 до 90, например 25.")
+            return
+        set_setting("target_margin", value)
+    else:
+        parsed = parse_money(message.text)
+        if parsed is None or (kind in ("in", "out") and parsed[0] <= 0):
+            await message.answer("Не понял сумму 🤔 Напиши число, например 200.")
+            return
+        amount, note = parsed
+        cap = capital()
+        if kind == "start":
+            start_money(amount)
+        elif cap is None:
+            await state.clear()
+            await message.answer("Сначала введи деньги на руках в разделе «💰 Капитал».")
+            return
+        else:
+            ensure_snapshot()  # если начался новый месяц, запомнить капитал до этого движения
+            if kind == "out":
+                if amount > cap["cash"]:
+                    await message.answer(f"На руках только {money_text(cap['cash'])}. Напиши сумму поменьше "
+                                         "или сначала поправь деньги на руках.")
+                    return
+                add_money("out", -amount, note)
+            elif kind == "in":
+                add_money("in", amount, note)
+            elif round(amount - cap["cash"], 2):
+                add_money("fix", amount - cap["cash"], note)
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
+    await state.clear()
+    await show_capital(message, edit=False)
+
+
+def money_line(move):
+    amount = money_text(move["amount"]) if move["kind"] == "start" else profit_text(move["amount"])
+    return f"{MONEY_KINDS[move['kind']]}: {amount}" + (f" · {move['note']}" if move["note"] else "")
+
+
+def removable_moves():
+    """Удалить можно только движения этого месяца: прошлые уже вошли в запомненный капитал."""
+    snaps = list_snapshots()
+    after = snaps[-1]["money_id"] if snaps else 0
+    return [m for m in list_money(after) if m["kind"] in MONEY_OUTSIDE]
+
+
+async def show_money_moves(message, edit):
+    ensure_snapshot()
+    moves = [m for m in list_money() if m["kind"] in MONEY_KINDS]
+    lines = ["📒 <b>Движения денег</b>", "<i>Покупки и продажи бот учитывает сам, здесь их нет.</i>", ""]
+    lines += [f"{date_text(m['created_at'])} · {esc(money_line(m))}" for m in moves[:MONEY_LIMIT]]
+    if len(moves) > MONEY_LIMIT:
+        lines.append(f"<i>Показаны последние {MONEY_LIMIT} из {len(moves)}.</i>")
+    rows = [[btn(f"🗑 {money_line(m)}", f"capd:{m['id']}")] for m in removable_moves()[:10]]
+    if rows:
+        lines += ["", "Записал по ошибке? Нажми на движение, чтобы удалить его."]
+    rows.append([btn("⬅️ Назад", "cap")])
+    await show(message, "\n".join(lines), kb(rows), edit)
+
+
+@dp.callback_query(F.data == "capl")
+async def cb_money_moves(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_money_moves(cb.message, edit=True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("capd:") | F.data.startswith("capdok:"))
+async def cb_money_delete(cb: CallbackQuery):
+    action, move_id = cb.data.split(":")
+    move = next((m for m in removable_moves() if m["id"] == int(move_id)), None)
+    if move is None:
+        await cb.answer("Это движение уже нельзя удалить. Поправь сумму на руках.", show_alert=True)
+        return
+    if action == "capd":
+        await show(cb.message, f"Удалить движение?\n{esc(money_line(move))}\n\nДеньги на руках пересчитаются.",
+                   kb([[btn("🗑 Да, удалить", f"capdok:{move_id}"), btn("Отмена", "capl")]]), True)
+        await cb.answer()
+        return
+    with closing(db()) as conn, conn:
+        conn.execute("DELETE FROM money WHERE id = ?", (move["id"],))
+    await cb.answer("Удалено")
+    await show_money_moves(cb.message, edit=True)
+
+
+@dp.callback_query(F.data == "caph")
+async def cb_capital_months(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    ensure_snapshot()
+    months = capital_months() if money_started() else []
+    lines = ["📆 <b>Капитал по месяцам</b>",
+             "<i>Рост без вложений, взятых денег и поправок.</i>"]
+    for row in reversed(months[-12:]):
+        lines += ["", f"<b>{month_title(row['month'])}</b>: {growth_text(row)}",
+                  f"{money_text(row['start'])} → {money_text(row['end'])}"]
+        if outside_text(row):
+            lines.append(outside_text(row))
+    if not months:
+        lines += ["", "Пока пусто: сначала введи деньги на руках."]
+    await show(cb.message, "\n".join(lines), kb([[btn("⬅️ Назад", "cap")]]), True)
+    await cb.answer()
+
+
+# --- залежавшееся -------------------------------------------------------------
+def stale_items():
+    """(дней, сумма, подпись, кнопка) для деталей и сборок старше порога, самые старые первыми,
+    и сколько записей на складе без даты поступления."""
+    limit, items, undated = stale_days(), [], 0
+    for cat_key in CATEGORIES:
+        for p in list_parts(cat_key):
+            days = part_days(p)
+            if days is None:
+                undated += 1
+            elif days >= limit:
+                items.append((days, part_price(p) or 0, part_label(p), cat_key, f"view:{p['id']}"))
+    for b in list_builds():
+        parts = build_parts(b["id"])
+        days = build_days(b, parts)
+        if days is not None and days >= limit:
+            costs = build_costs(b["id"], parts)
+            items.append((days, costs["parts"] + costs["expenses"], b["name"], None, f"bld:{b['id']}"))
+    return sorted(items, key=lambda i: -i[0]), undated
+
+
+async def show_stale(message, edit):
+    items, undated = stale_items()
+    lines = [f"🐌 <b>Залежалось: {stale_days()} дн. и больше</b>", ""]
+    if items:
+        lines += [f"Позиций: {len(items)}", f"В них денег: <b>{money_text(sum(i[1] for i in items))}</b>"]
+        if len(items) > HISTORY_LIMIT:
+            lines.append(f"<i>Показаны {HISTORY_LIMIT} самых старых.</i>")
+    else:
+        lines.append("Ничего не залежалось 👍")
+    if undated:
+        lines.append(f"<i>Без даты поступления: {undated}, их срок неизвестен.</i>")
+    rows = []
+    for days, cost, label, cat_key, data in items[:HISTORY_LIMIT]:
+        text = f"{days} дн. · {label} · {money_text(cost)}"
+        rows.append([icon_btn(cat_key, text, data) if cat_key else btn(f"🛠 {text}", data)])
+    rows.append([btn(f"• {n} дн." if n == stale_days() else f"{n} дн.", f"staleset:{n}")
+                 for n in STALE_CHOICES])
+    rows.append([btn("⬅️ Назад", "cap")])
+    await show(message, "\n".join(lines), kb(rows), edit)
+
+
+@dp.callback_query(F.data == "stale")
+async def cb_stale(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_stale(cb.message, edit=True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("staleset:"))
+async def cb_stale_set(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    days = int(cb.data.split(":")[1])
+    if days in STALE_CHOICES:
+        set_setting("stale_days", days)
+    await show_stale(cb.message, edit=True)
+    await cb.answer()
+
+
+# --- прибыль по покупкам целиком ------------------------------------------------
+@dp.callback_query(F.data == "lots")
+async def cb_lots(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    lots = list_lots()
+    text = "🛒 <b>Покупки целиком</b>\n\n"
+    text += "<i>Кнопка: дата · цена покупки → сколько уже вернулось</i>" if lots else "Пока ни одной."
+    if len(lots) > HISTORY_LIMIT:
+        text += f"\n<i>Показаны последние {HISTORY_LIMIT} из {len(lots)}.</i>"
+    rows = []
+    for lot in lots[:HISTORY_LIMIT]:
+        day = day_text(lot["day"]) if lot["day"] else "без даты"
+        rows.append([btn(f"{day} · {money_text(lot['price'])} → {money_text(lot_result(lot['id'])['revenue'])}",
+                         f"lotinfo:{lot['id']}")])
+    rows.append([btn("⬅️ Назад", "hist")])
+    await show(cb.message, text, kb(rows), True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.startswith("lotinfo:"))
+async def cb_lot_info(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    lot = get_lot(int(cb.data.split(":")[1]))
+    if lot is None:
+        await cb.answer("Не найдено", show_alert=True)
+        return
+    r = lot_result(lot["id"])
+    lines = [f"🛒 <b>Покупка {day_text(lot['day']) if lot['day'] else 'без даты'} "
+             f"за {money_text(lot['price'])}</b>", "",
+             f"💵 Вернулось с продаж: {money_text(r['revenue'])} ({r['sold_count']:.0f} шт.)",
+             f"📦 Ещё не продано по закупке: {money_text(r['left'])} ({r['left_count']:.0f} шт.)"]
+    gone = round(lot["price"] - r["left"] - r["sold_cost"], 2)
+    if gone > 0:
+        lines.append(f"🗑 Удалено или цена изменена: {money_text(gone)}")
+    lines.append("")
+    if r["sold_count"]:
+        lines += [f"📈 Прибыль по проданному: <b>{profit_text(r['revenue'] - r['sold_cost']) or '0'}</b>",
+                  margin_text(r["sold_cost"], r["revenue"])]
+    rest = round(lot["price"] - r["revenue"], 2)
+    lines.append(f"До окупаемости осталось: {money_text(rest)}" if rest > 0
+                 else f"✅ Покупка окупилась, сверху {money_text(-rest)}")
+    lines.append("<i>У деталей в проданных сборках выручка — их доля в цене сборки.</i>")
+    await show(cb.message, "\n".join(lines), kb([[btn("⬅️ К покупкам", "lots")]]), True)
+    await cb.answer()
+
+
+# ---------------------------------------------------------------------------
 # РЕЗЕРВНАЯ КОПИЯ: файл базы присылается в Telegram и восстанавливается из него
 # ---------------------------------------------------------------------------
 def db_snapshot():
@@ -4329,6 +4991,10 @@ async def daily_backup_once(bot):
 async def daily_backup(bot):
     """Раз в день в BACKUP_HOUR обновляет закреплённые копии. Не дублирует после перезапуска."""
     while True:
+        try:
+            ensure_snapshot()  # в начале месяца запомнить капитал
+        except Exception:
+            logging.exception("Не получилось запомнить капитал за месяц")
         try:
             now = now_dt()
             today = now.date().isoformat()
