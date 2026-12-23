@@ -76,7 +76,7 @@ DB_PATH = DATA_DIR / "warehouse.db"
 # Автобэкап: раз в день в это время (по TZ_HOURS) бот тихо обновляет закреплённый файл базы
 BACKUP_HOUR = 23
 
-VERSION = "0.9.2"
+VERSION = "0.95"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -950,6 +950,8 @@ def delete_setting(key):
 # вложил, взял, поправил) + итог торговли по самой базе (trade_balance). Поэтому покупка, правка цены,
 # продажа и её отмена меняют деньги сами, отдельно ничего записывать не нужно.
 MONEY_OUTSIDE = ("in", "out", "fix")  # деньги пришли или ушли мимо торговли: в рост капитала не входят
+# Расход бизнеса (kind "biz", с 0.95: такси, доставка, инструменты) сюда не входит, поэтому уменьшает рост
+MONEY_REMOVABLE = MONEY_OUTSIDE + ("biz",)
 
 
 def assets():
@@ -1066,7 +1068,8 @@ def ensure_snapshot():
 
 
 def capital_months():
-    """По месяцам: капитал в начале и в конце, вложено, взято, поправки и чистый рост."""
+    """По месяцам: капитал в начале и в конце, вложено, взято, поправки, чистый рост
+    и расходы бизнеса (biz, они в росте уже учтены)."""
     snaps, cap = list_snapshots(), capital()
     out = []
     for i, snap in enumerate(snaps):
@@ -1075,6 +1078,7 @@ def capital_months():
         moves = list_money(snap["money_id"], nxt["money_id"] if nxt else None)
         sums = {k: round(sum(m["amount"] for m in moves if m["kind"] == k), 2) for k in MONEY_OUTSIDE}
         out.append({"month": snap["month"], "day": snap["day"], "start": snap["total"], "end": end, **sums,
+                    "biz": round(-sum(m["amount"] for m in moves if m["kind"] == "biz"), 2),
                     "growth": round(end - snap["total"] - sum(sums.values()), 2)})
     return out
 
@@ -1573,7 +1577,8 @@ def home_text():
                 f"💵 Наличка: <b>{money_text(cap['cash'])}</b>")
         goods = cap["stock"] + cap["builds"]
     return (f"🖥 <b>Склад комплектующих</b>  <i>v{VERSION}</i>\n\n{cash}\n"
-            f"📦 В деталях и сборках: <b>{money_text(goods)}</b>\n\nЧто будем делать?")
+            f"📦 В деталях и сборках: <b>{money_text(goods)}</b>\n\n"
+            "<i>Напиши название, чтобы найти деталь, или «такси 20», чтобы записать расход.</i>")
 
 
 def main_menu():
@@ -2021,13 +2026,13 @@ async def show_pick(message, cat_key, build_id=0):
     await show(message, text, kb(rows), True)
 
 
-async def show_folder(message, part_id, build_id=None):
+async def show_folder(message, part_id, build_id=None, edit=True):
     """Папка: все записи одной модели. build_id=None — со склада, иначе выбор в сборку
     (0 — новая сборка); в сборку показываются только подходящие записи."""
     part = get_part(part_id)
     if part is None or part["cat"] not in CATEGORIES:
         await show(message, "Эта деталь не найдена (возможно, уже удалена).",
-                   kb([[btn("⬅️ К категориям", "parts")]]), True)
+                   kb([[btn("⬅️ К категориям", "parts")]]), edit)
         return
     cat_key = part["cat"]
     if build_id is None:
@@ -2042,7 +2047,7 @@ async def show_folder(message, part_id, build_id=None):
     name = esc(str(part["data"].get("name", "—")))
     if not group:
         await show(message, f"📂 <b>{name}</b>\n\nСвободных штук этой модели не осталось.",
-                   kb([[btn("⬅️ Назад", back)]]), True)
+                   kb([[btn("⬅️ Назад", back)]]), edit)
         return
     total = sum(part_count(p) for p in group)
     text = (f"📂 <b>{name}</b>\n<i>{CATEGORIES[cat_key]['plural']}</i>\n"
@@ -2050,7 +2055,7 @@ async def show_folder(message, part_id, build_id=None):
             "<i>В строке видно только то, чем штуки отличаются, и цену строки.</i>")
     rows = [[btn(diff_label(p, group), f"{prefix}{p['id']}")] for p in group]
     rows.append([btn("⬅️ Назад", back)])
-    await show(message, text, kb(rows), True)
+    await show(message, text, kb(rows), edit)
 
 
 async def show_quantity(message, build_id, part, limit):
@@ -3508,6 +3513,16 @@ def sales_in(start, end):
     return b_items, p_items
 
 
+def business_expenses_in(start, end):
+    """Сумма расходов бизнеса за период. start=None: с самого начала."""
+    with closing(db()) as conn:
+        total = conn.execute(
+            "SELECT COALESCE(SUM(amount), 0) FROM money WHERE kind = 'biz' "
+            "AND substr(created_at, 1, 10) BETWEEN ? AND ?",
+            (start.isoformat() if start else "", end.isoformat())).fetchone()[0]
+    return round(-total, 2)
+
+
 def sale_days_in(start, end):
     """Сроки продаж за период в днях (только где известна дата поступления)."""
     a, b = start.isoformat(), end.isoformat()
@@ -3580,6 +3595,11 @@ async def show_stats(message, mode, anchor, edit):
         days = sale_days_in(start, end)
         if days:
             lines.append(f"⏱ Средний срок продажи: {round(sum(days) / len(days))} дн.")
+    spent = business_expenses_in(None if mode == "a" else start, end)
+    if spent:
+        profit = sum(s - c for c, s in all_items)
+        lines += ["", f"🧾 Расходы бизнеса: {money_text(spent)}",
+                  f"Прибыль после расходов: <b>{profit_text(profit - spent) or '0'}</b>"]
 
     rows = []
     if mode in ("m", "w"):
@@ -4662,8 +4682,8 @@ async def cb_lot_delete_ok(cb: CallbackQuery, state: FSMContext):
 # ---------------------------------------------------------------------------
 MONEY_FIELD = field("money", "Сумма", "number", minimum=0)
 MARGIN_FIELD = field("margin", "Целевая маржа", "number", minimum=1, maximum=90)
-MONEY_KINDS = {"start": "🏁 Стартовая сумма", "in": "➕ Вложение", "out": "➖ Трата",
-               "fix": "✏️ Поправка", "loss": "💥 Списано"}
+MONEY_KINDS = {"start": "🏁 Стартовая сумма", "in": "➕ Вложение", "out": "➖ Личная трата",
+               "biz": "🧾 Расход бизнеса", "fix": "✏️ Поправка", "loss": "💥 Списано"}
 MONEY_RE = re.compile(r"(\d{1,3}(?: \d{3})+|\d+)([.,]\d{1,2})?(?:\s+(.*))?", re.S)
 MONEY_LIMIT = 20  # сколько последних движений показывать
 
@@ -4676,6 +4696,19 @@ def parse_money(text):
     whole, cents, note = match.groups()
     amount = float(whole.replace(" ", "") + (cents or "").replace(",", "."))
     return amount, " ".join((note or "").split())[:60]
+
+
+# «такси 20», «доставка 1 500 лари»: сумма в конце
+NOTE_MONEY_RE = re.compile(r"(\S.*?)\s+(\d{1,3}(?: \d{3})+|\d+)([.,]\d{1,2})?\s*(?:лари|лар|gel|₾)?\.?", re.S | re.I)
+
+
+def parse_note_money(text):
+    """'такси 20' -> (20, 'такси'). None, если текст не заканчивается суммой."""
+    match = NOTE_MONEY_RE.fullmatch(text.strip().replace("\u00a0", " "))
+    if not match:
+        return None
+    note, whole, cents = match.groups()
+    return float(whole.replace(" ", "") + (cents or "").replace(",", ".")), " ".join(note.split())[:60]
 
 
 def month_title(month):
@@ -4723,8 +4756,11 @@ async def show_capital(message, edit):
                       f"<b>{growth_text(month)}</b>"]
         if outside_text(month):
             lines.append(f"<i>Отдельно от роста: {outside_text(month)}</i>")
+        if month["biz"]:
+            lines.append(f"🧾 Расходы бизнеса: {money_text(month['biz'])} <i>(в росте уже вычтены)</i>")
         rows = [
-            [btn("➖ Трата", "capm:out"), btn("➕ Вложение", "capm:in")],
+            [btn("🧾 Расход бизнеса", "capm:biz")],
+            [btn("➖ Личная трата", "capm:out"), btn("➕ Вложение", "capm:in")],
             [btn("✏️ Поправить сумму", "capm:fix")],
             [btn("📒 Движения денег", "capl"), btn("📆 По месяцам", "caph")],
         ]
@@ -4765,7 +4801,9 @@ async def cb_money_ask(cb: CallbackQuery, state: FSMContext):
     text = {
         "start": "🏁 <b>Деньги на руках</b>\n\nСколько денег у бизнеса сейчас, без стоимости деталей? "
                  "Напиши число (0 тоже можно).\n<i>Например: 1200</i>",
-        "out": f"➖ <b>Трата</b>\n{cash}Сколько денег ушло? {note}",
+        "biz": f"🧾 <b>Расход бизнеса</b>\n{cash}Такси, доставка, инструменты: уменьшает рост капитала.\n"
+               "Сколько потратил? Можно сразу с пометкой.\n<i>Например: такси 20</i>",
+        "out": f"➖ <b>Личная трата</b>\n{cash}Сколько денег ушло? {note}",
         "in": f"➕ <b>Вложение</b>\n{cash}Сколько денег пришло? {note}",
         "fix": f"✏️ <b>Поправить сумму</b>\n{cash}Сколько денег на руках на самом деле? "
                "Разницу бот запишет как поправку.\n<i>Например, если добавил деталь, "
@@ -4784,15 +4822,15 @@ async def cb_money_ask(cb: CallbackQuery, state: FSMContext):
 
 
 def record_money(kind, amount, note):
-    """Записывает трату (out) или вложение (in). Возвращает текст ошибки или None."""
+    """Записывает личную трату (out), расход бизнеса (biz) или вложение (in). Возвращает текст ошибки или None."""
     cap = capital()
     if cap is None:
         return "Сначала введи деньги на руках в разделе «💰 Капитал»."
-    if kind == "out" and amount > cap["cash"]:
+    if kind in ("out", "biz") and amount > cap["cash"]:
         return (f"На руках только {money_text(cap['cash'])}. Напиши сумму поменьше "
                 "или сначала поправь деньги на руках.")
     ensure_snapshot()  # если начался новый месяц, запомнить капитал до этого движения
-    add_money(kind, -amount if kind == "out" else amount, note)
+    add_money(kind, amount if kind == "in" else -amount, note)
     return None
 
 
@@ -4807,15 +4845,15 @@ async def on_money(message: Message, state: FSMContext, bot: Bot):
             return
         set_setting("target_margin", value)
     else:
-        parsed = parse_money(message.text)
-        if parsed is None or (kind in ("in", "out") and parsed[0] <= 0):
+        parsed = parse_money(message.text) or parse_note_money(message.text)
+        if parsed is None or (kind in ("in", "out", "biz") and parsed[0] <= 0):
             await message.answer("Не понял сумму 🤔 Напиши число, например 200.")
             return
         amount, note = parsed
         cap = capital()
         if kind == "start":
             start_money(amount)
-        elif kind in ("in", "out"):
+        elif kind in ("in", "out", "biz"):
             error = record_money(kind, amount, note)
             if error:
                 await message.answer(error)
@@ -4837,7 +4875,7 @@ def removable_moves():
     """Удалить можно только движения этого месяца: прошлые уже вошли в запомненный капитал."""
     snaps = list_snapshots()
     after = snaps[-1]["money_id"] if snaps else 0
-    return [m for m in list_money(after) if m["kind"] in MONEY_OUTSIDE]
+    return [m for m in list_money(after) if m["kind"] in MONEY_REMOVABLE]
 
 
 async def show_money_moves(message, edit):
@@ -4889,6 +4927,8 @@ async def cb_capital_months(cb: CallbackQuery, state: FSMContext):
     for row in reversed(months[-12:]):
         lines += ["", f"<b>{month_title(row['month'])}</b>: {growth_text(row)}",
                   f"{money_text(row['start'])} → {money_text(row['end'])}"]
+        if row["biz"]:
+            lines.append(f"🧾 расходы бизнеса {money_text(row['biz'])}")
         if outside_text(row):
             lines.append(outside_text(row))
     if not months:
@@ -5188,25 +5228,174 @@ async def daily_backup(bot):
         await asyncio.sleep(600)
 
 
-# --- деньги свободным сообщением (с 0.9.2): «456» или «456 бензин» -> трата или вложение? ----------
-# Срабатывает, только если бот сейчас ничего не спрашивает: ответы на вопросы ловят обработчики выше.
-@dp.message(StateFilter(None), F.text.regexp(r"^\s*\d"))
-async def on_quick_money(message: Message, state: FSMContext):
-    parsed = parse_money(message.text)
-    if parsed is None or parsed[0] <= 0:
-        await message.answer("Не понял сумму 🤔 Чтобы записать деньги, напиши число, "
-                             "можно с пометкой: 456 или 456 бензин.")
+# --- поиск комплектующих (с 0.95) ------------------------------------------------------------------
+# Как ещё называют категорию: «видеокарта 8 гб», «озу ddr4»
+SEARCH_WORDS = {
+    "mb": "материнская плата материнка мать", "cpu": "процессор проц", "ram": "оперативная память оперативка озу",
+    "ssd": "ссд накопитель диск", "hdd": "хдд жесткий диск накопитель винчестер", "case": "корпус",
+    "fan": "вентилятор", "gpu": "видеокарта видяха", "psu": "блок питания бп", "cooler": "кулер", "other": "прочее",
+}
+# Русское написание -> как в названиях деталей (голосовой ввод часто пишет по-русски)
+SEARCH_ALIASES = {
+    "райзен": "ryzen", "интел": "intel", "амд": "amd", "ртх": "rtx", "гтх": "gtx", "радеон": "radeon",
+    "ддр": "ddr", "ссд": "ssd", "нвме": "nvme", "кингстон": "kingston", "самсунг": "samsung", "асус": "asus",
+    "гигабайт": "gigabyte", "мси": "msi", "зеон": "xeon", "gb": "гб", "tb": "тб",
+}
+SEARCH_LIMIT = 10  # кнопок в каждом разделе
+
+
+def search_word_re(word):
+    """«i5-12400» найдёт «i5 12400F», «5600» найдёт «5600X», но «60» не найдёт «3060»."""
+    runs = re.findall(r"[^\W\d_]+|\d+", word)
+    if not runs:
+        return None
+    alts = [f"(?:{r}|{SEARCH_ALIASES[r]})" if r in SEARCH_ALIASES else r for r in runs]
+    start = r"(?<!\d)" if runs[0].isdigit() else r"(?<![^\W\d_])"
+    return re.compile(start + r"[^\w\n]*".join(alts) + (r"(?!\d)" if runs[-1].isdigit() else ""))
+
+
+def search_text(part):
+    """Всё, по чему ищется деталь: название, категория, характеристики, заметки (без цены и количества)."""
+    data, lines = part["data"], [str(part["data"].get("name", "")), SEARCH_WORDS.get(part["cat"], "")]
+    for fld in CATEGORIES[part["cat"]]["fields"]:
+        value = data.get(fld["key"])
+        if fld["key"] in ("name", "count", "price", "health", "v12_unit") or value in (None, "", [], "Есть", "Нет"):
+            continue
+        lines.append(plain(fld, value, data))
+        if fld["key"] == "size" and part["cat"] in ("ssd", "hdd") and isinstance(value, (int, float)) \
+                and value >= 1000 and value % 1000 == 0:
+            lines.append(f"{int(value // 1000)} тб")
+    return "\n".join(lines).lower().replace("ё", "е")
+
+
+def search_parts(query):
+    """{"stock": группы одной модели, "open": [(сборка, детали)], "sold": детали и (сборка, детали)}.
+    Подходит деталь, в которой есть все слова запроса. Только цифры ищутся лишь в названии."""
+    query = query.lower().replace("ё", "е")
+    words = [w for w in map(search_word_re, query.split()) if w]
+    out = {"stock": [], "open": [], "sold": []}
+    if not words or len(re.sub(r"[\W_]", "", query)) < 2:
+        return out
+    name_only = not re.search(r"[^\W\d_]", query)
+    with closing(db()) as conn:
+        parts = [_row_to_part(r) for r in conn.execute(f"SELECT {PART_COLS} FROM parts ORDER BY id DESC")]
+        builds = {r["id"]: dict(r) for r in conn.execute(f"SELECT {BUILD_COLS} FROM builds ORDER BY id DESC")}
+    free, inside, sold = [], {}, []
+    for p in parts:
+        if p["cat"] not in CATEGORIES:
+            continue
+        text = str(p["data"].get("name", "")).lower().replace("ё", "е") if name_only else search_text(p)
+        if not all(w.search(text) for w in words):
+            continue
+        if p["build_id"] in builds:
+            inside.setdefault(p["build_id"], []).append(p)
+        elif p["sold_price"] is not None:
+            sold.append((str(p["sold_at"]), p, None))
+        else:
+            free.append(p)
+    order = list(CATEGORIES)
+    free.sort(key=lambda p: (order.index(p["cat"]), str(p["data"].get("name", "")).lower()))
+    out["stock"] = group_folders(free)
+    for build_id, build in builds.items():
+        found = inside.get(build_id, [])
+        if not found and not all(w.search(build["name"].lower().replace("ё", "е")) for w in words):
+            continue
+        if build["status"] == "sold":
+            sold.append((str(build["sold_at"]), build, found))
+        else:
+            out["open"].append((build, found))
+    out["sold"] = [(item, found) for _, item, found in sorted(sold, key=lambda x: x[0], reverse=True)]
+    return out
+
+
+def found_count(found):
+    return sum(map(len, found.values()))
+
+
+def found_build_label(build, parts):
+    names = ", ".join(title_in_build(p) for p in parts[:2]) + ("…" if len(parts) > 2 else "")
+    return build["name"] + (f" · {names}" if parts else "")
+
+
+async def show_found(message, query, found, edit):
+    """Находки: склад, сборки, проданное. Кнопки открывают карточку новым сообщением, список остаётся."""
+    query = " ".join(query.split())
+    query = query if len(query) <= 60 else query[:59] + "…"
+    if not found_count(found):
+        await show(message, f"🔍 <b>{esc(query)}</b>\n\nНичего не нашёл ни на складе, ни в сборках, ни в проданном.",
+                   kb([[btn("🧩 Комплектующие", "parts"), btn("🏠 Главное меню", "home")]]), edit)
         return
+    lines, rows = [f"🔍 <b>{esc(query)}</b>", ""], []
+    if found["stock"]:
+        lines.append(f"📦 На складе: <b>{sum(part_count(p) for g in found['stock'] for p in g)} шт.</b>")
+        for group in found["stock"][:SEARCH_LIMIT]:
+            first = group[0]
+            if len(group) > 1:
+                rows.append([btn(folder_label(group), f"f:fold:{first['id']}")])
+            else:
+                rows.append([icon_btn(first["cat"], part_label(first, with_price=True), f"f:view:{first['id']}")])
+    else:
+        lines.append("📦 На складе: нет")
+    if found["open"]:
+        lines.append(f"🛠 В сборках: {len(found['open'])}")
+        for build, parts in found["open"][:SEARCH_LIMIT]:
+            rows.append([btn(f"🛠 {found_build_label(build, parts)}", f"f:bld:{build['id']}")])
+    if found["sold"]:
+        lines.append(f"💵 Продано: {len(found['sold'])}")
+        for item, parts in found["sold"][:SEARCH_LIMIT]:
+            if parts is None:
+                label, target = title_in_build(item), "view"
+            else:
+                label, target = f"🛠 {found_build_label(item, parts)}", "bld"
+            rows.append([btn(f"💵 {day_text(item['sold_at'])} · {label} → {money_text(item['sold_price'] or 0)}",
+                             f"f:{target}:{item['id']}")])
+    if any(len(items) > SEARCH_LIMIT for items in found.values()):
+        lines.append(f"\n<i>В каждом разделе показаны первые {SEARCH_LIMIT}. Добавь слово, чтобы уточнить.</i>")
+    rows.append([btn("🏠 Главное меню", "home")])
+    await show(message, "\n".join(lines), kb(rows), edit)
+
+
+@dp.callback_query(F.data.regexp(r"^f:(view|fold|bld):\d+$"))
+async def cb_found(cb: CallbackQuery):
+    _, target, item_id = cb.data.split(":")
+    screen = {"view": show_card, "bld": show_build, "fold": show_folder}[target]
+    await screen(cb.message, int(item_id), edit=False)
+    await cb.answer()
+
+
+# --- обычное сообщение: поиск или деньги (деньги с 0.9.2, поиск с 0.95) ------------------------------
+# Срабатывает, только если бот сейчас ничего не спрашивает: ответы на вопросы ловят обработчики выше.
+# Есть сумма («456», «456 бензин», «такси 20») -> бот спрашивает, что это. Суммы нет -> сразу поиск.
+@dp.message(StateFilter(None), F.text, ~F.text.startswith("/"))
+async def on_free_text(message: Message, state: FSMContext):
+    parsed, found = parse_money(message.text) or parse_note_money(message.text), search_parts(message.text)
+    if parsed is None or parsed[0] <= 0:
+        if re.fullmatch(r"[\d.,\s]+", message.text):
+            await message.answer("Не понял сумму 🤔 Чтобы записать деньги, напиши число, "
+                                 "можно с пометкой: 456 или такси 20.")
+            return
+        await show_found(message, message.text, found, edit=False)
+        return
+    count = found_count(found)
     if not money_started():
-        await message.answer("Чтобы записывать траты и вложения, сначала введи, сколько денег на руках сейчас.",
+        if count:
+            await show_found(message, message.text, found, edit=False)
+            return
+        await message.answer("Среди комплектующих такого нет. А чтобы записывать расходы и вложения, "
+                             "сначала введи, сколько денег на руках сейчас.",
                              reply_markup=kb([[btn("▶️ Ввести деньги на руках", "capm:start")]]))
         return
     amount, note = parsed
+    rows = [[btn("🧾 Расход бизнеса", "qm:biz")],
+            [btn("➖ Личная трата", "qm:out"), btn("➕ Вложение", "qm:in")]]
+    if count:
+        rows.append([btn(f"🔍 Найти деталь ({count})", "qm:find")])
+    rows.append([btn("❌ Отмена", "qm:no")])
     sent = await message.answer(
-        f"💵 <b>{money_text(amount)}</b>" + (f" · {esc(note)}" if note else "") + "\n\nЭто трата или вложение?",
-        reply_markup=kb([[btn("➖ Трата", "qm:out"), btn("➕ Вложение", "qm:in")], [btn("❌ Отмена", "qm:no")]]))
+        f"💵 <b>{money_text(amount)}</b>" + (f" · {esc(note)}" if note else "") + "\n\nЧто это?",
+        reply_markup=kb(rows))
     quick = dict((await state.get_data()).get("quick") or {})
-    quick[sent.message_id] = parsed  # у каждого вопроса своя сумма: можно написать несколько подряд
+    quick[sent.message_id] = (amount, note, message.text)  # у каждого вопроса своя сумма: можно несколько подряд
     await state.update_data(quick=quick)
 
 
@@ -5220,10 +5409,16 @@ async def cb_quick_money(cb: CallbackQuery, state: FSMContext):
         await show(cb.message, "Отменено, ничего не записано.", kb([[btn("🏠 Главное меню", "home")]]), True)
         await cb.answer()
         return
-    if parsed is None or kind not in ("in", "out"):
-        await cb.answer("Вопрос устарел. Напиши сумму ещё раз.", show_alert=True)
+    if parsed is None or kind not in ("in", "out", "biz", "find"):
+        await cb.answer("Вопрос устарел. Напиши ещё раз.", show_alert=True)
         return
-    error = record_money(kind, *parsed)
+    amount, note, text = parsed
+    if kind == "find":
+        await state.update_data(quick=quick)
+        await show_found(cb.message, text, search_parts(text), edit=True)
+        await cb.answer()
+        return
+    error = record_money(kind, amount, note)
     if error:
         await cb.answer(error, show_alert=True)
         return
