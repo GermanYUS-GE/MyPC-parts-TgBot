@@ -29,7 +29,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.middlewares.base import BaseRequestMiddleware
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.methods import EditMessageText, SendMessage
@@ -76,7 +76,7 @@ DB_PATH = DATA_DIR / "warehouse.db"
 # Автобэкап: раз в день в это время (по TZ_HOURS) бот тихо обновляет закреплённый файл базы
 BACKUP_HOUR = 23
 
-VERSION = "0.9.1"
+VERSION = "0.9.2"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -1558,15 +1558,30 @@ async def remove_keyboard(bot, chat_id, message_id):
 # ---------------------------------------------------------------------------
 # ЭКРАНЫ (меню)
 # ---------------------------------------------------------------------------
-HOME_TEXT = f"🖥 <b>Склад комплектующих</b>  <i>v{VERSION}</i>\n\nЧто будем делать?"
 PARTS_TEXT = "🧩 <b>Комплектующие</b>\n\nВыбери категорию:"
 
 
+def home_text():
+    """Главный экран: капитал, наличка и остальное видны сразу. /capital в тексте нажимается."""
+    cap = capital()
+    if cap is None:
+        a = assets()
+        cash = "💰 Деньги на руках ещё не введены · /capital"
+        goods = a["stock"] + a["builds"]
+    else:
+        cash = (f"💰 Капитал: <b>{money_text(cap['total'])}</b> · /capital\n"
+                f"💵 Наличка: <b>{money_text(cap['cash'])}</b>")
+        goods = cap["stock"] + cap["builds"]
+    return (f"🖥 <b>Склад комплектующих</b>  <i>v{VERSION}</i>\n\n{cash}\n"
+            f"📦 В деталях и сборках: <b>{money_text(goods)}</b>\n\nЧто будем делать?")
+
+
 def main_menu():
+    cap = capital()
     return kb(([[btn("🚪 Выйти из теста", "testoff")]] if TEST_DB.get() else []) + [
+        [btn("💰 Капитал" + (f": {money_text(cap['total'])}" if cap else ""), "cap")],
         [btn("🧩 Комплектующие", "parts")],
         [btn("🛠 Сборки", "builds")],
-        [btn("💰 Капитал", "cap")],
         [btn("📜 История и статистика", "hist")],
         [btn("💾 Резервная копия", "bk")],
     ])
@@ -2493,6 +2508,7 @@ REPLY_KB = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=MENU_BUTTON)]],
 MENU_BUTTON_TEXT = f"Кнопка «{MENU_BUTTON}» внизу всегда открывает главное меню 👇"
 BOT_COMMANDS = [
     BotCommand(command="menu", description="Главное меню"),
+    BotCommand(command="capital", description="Капитал и деньги на руках"),
     BotCommand(command="backup", description="Обновить копию базы"),
     BotCommand(command="test", description="Тестовый режим: включить или выйти"),
     BotCommand(command="start", description="Перезапуск и кнопка «Меню»"),
@@ -2503,7 +2519,7 @@ BOT_COMMANDS = [
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await message.answer(MENU_BUTTON_TEXT, reply_markup=REPLY_KB)
-    await message.answer(HOME_TEXT, reply_markup=main_menu())
+    await message.answer(home_text(), reply_markup=main_menu())
 
 
 @dp.message(Command("menu"))
@@ -2512,7 +2528,7 @@ async def cmd_menu(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     await state.clear()
     await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))  # недописанный вопрос
-    await message.answer(HOME_TEXT, reply_markup=main_menu())
+    await message.answer(home_text(), reply_markup=main_menu())
 
 
 async def finish_test(message, state):
@@ -2521,7 +2537,7 @@ async def finish_test(message, state):
     TEST_DB.set(None)  # дальше в этом же ответе — уже основная база
     await message.answer("✅ Тестовый режим закончен. Всё, что ты в нём сделал, удалено. "
                          "Основная база осталась такой, какой была.")
-    await message.answer(HOME_TEXT, reply_markup=main_menu())
+    await message.answer(home_text(), reply_markup=main_menu())
 
 
 @dp.message(Command("test"))
@@ -2538,7 +2554,7 @@ async def cmd_test(message: Message, state: FSMContext, bot: Bot):
         "• Каждое сообщение теста начинается со слова ТЕСТ.\n"
         "• <b>Настоящие покупки и продажи сюда не записывай:</b> при выходе всё удалится.\n"
         "• Выйти: /test ещё раз или кнопка «🚪 Выйти из теста» в главном меню.")
-    await message.answer(HOME_TEXT, reply_markup=main_menu())
+    await message.answer(home_text(), reply_markup=main_menu())
 
 
 @dp.callback_query(F.data == "testoff")
@@ -2562,7 +2578,7 @@ async def announce_update(bot):
         try:
             await bot.send_message(chat_id, f"🆕 Бот обновлён до v{VERSION}.\n\n{MENU_BUTTON_TEXT}",
                                    reply_markup=REPLY_KB)
-            await bot.send_message(chat_id, HOME_TEXT, reply_markup=main_menu())
+            await bot.send_message(chat_id, home_text(), reply_markup=main_menu())
             set_setting(key, VERSION)
         except Exception:
             logging.exception("Не получилось показать кнопку «Меню» в чате %s", chat_id)
@@ -2571,7 +2587,7 @@ async def announce_update(bot):
 @dp.callback_query(F.data == "home")
 async def cb_home(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    await show(cb.message, HOME_TEXT, main_menu(), True)
+    await show(cb.message, home_text(), main_menu(), True)
     await cb.answer()
 
 
@@ -3871,7 +3887,7 @@ async def cb_cancel(cb: CallbackQuery, state: FSMContext):
     elif data.get("cat"):
         await show_category(cb.message, data["cat"], edit=True)
     else:
-        await show(cb.message, HOME_TEXT, main_menu(), True)
+        await show(cb.message, home_text(), main_menu(), True)
 
 
 # ---------------------------------------------------------------------------
@@ -4646,7 +4662,7 @@ async def cb_lot_delete_ok(cb: CallbackQuery, state: FSMContext):
 # ---------------------------------------------------------------------------
 MONEY_FIELD = field("money", "Сумма", "number", minimum=0)
 MARGIN_FIELD = field("margin", "Целевая маржа", "number", minimum=1, maximum=90)
-MONEY_KINDS = {"start": "🏁 Стартовая сумма", "in": "➕ Вложил", "out": "➖ Взял из бизнеса",
+MONEY_KINDS = {"start": "🏁 Стартовая сумма", "in": "➕ Вложение", "out": "➖ Трата",
                "fix": "✏️ Поправка", "loss": "💥 Списано"}
 MONEY_RE = re.compile(r"(\d{1,3}(?: \d{3})+|\d+)([.,]\d{1,2})?(?:\s+(.*))?", re.S)
 MONEY_LIMIT = 20  # сколько последних движений показывать
@@ -4679,7 +4695,7 @@ def outside_text(row):
     if row["in"]:
         bits.append(f"вложено {money_text(row['in'])}")
     if row["out"]:
-        bits.append(f"взято {money_text(-row['out'])}")
+        bits.append(f"ушло {money_text(-row['out'])}")
     if row["fix"]:
         bits.append(f"поправки {profit_text(row['fix'])}")
     return " · ".join(bits)
@@ -4708,7 +4724,7 @@ async def show_capital(message, edit):
         if outside_text(month):
             lines.append(f"<i>Отдельно от роста: {outside_text(month)}</i>")
         rows = [
-            [btn("➖ Взять из бизнеса", "capm:out"), btn("➕ Вложить", "capm:in")],
+            [btn("➖ Трата", "capm:out"), btn("➕ Вложение", "capm:in")],
             [btn("✏️ Поправить сумму", "capm:fix")],
             [btn("📒 Движения денег", "capl"), btn("📆 По месяцам", "caph")],
         ]
@@ -4718,6 +4734,14 @@ async def show_capital(message, edit):
     rows.append([btn(f"🎯 Целевая маржа: {pct(target_margin())}", "capm:margin")])
     rows.append([btn("⬅️ Назад", "home")])
     await show(message, "\n".join(lines), kb(rows), edit)
+
+
+@dp.message(Command("capital"))
+async def cmd_capital(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    await state.clear()
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))  # недописанный вопрос
+    await show_capital(message, edit=False)
 
 
 @dp.callback_query(F.data == "cap")
@@ -4741,8 +4765,8 @@ async def cb_money_ask(cb: CallbackQuery, state: FSMContext):
     text = {
         "start": "🏁 <b>Деньги на руках</b>\n\nСколько денег у бизнеса сейчас, без стоимости деталей? "
                  "Напиши число (0 тоже можно).\n<i>Например: 1200</i>",
-        "out": f"➖ <b>Взять из бизнеса</b>\n{cash}Сколько взял на личное? {note}",
-        "in": f"➕ <b>Вложить в бизнес</b>\n{cash}Сколько вложил своих? {note}",
+        "out": f"➖ <b>Трата</b>\n{cash}Сколько денег ушло? {note}",
+        "in": f"➕ <b>Вложение</b>\n{cash}Сколько денег пришло? {note}",
         "fix": f"✏️ <b>Поправить сумму</b>\n{cash}Сколько денег на руках на самом деле? "
                "Разницу бот запишет как поправку.\n<i>Например, если добавил деталь, "
                "которую купил ещё до начала учёта денег.</i>",
@@ -4757,6 +4781,19 @@ async def cb_money_ask(cb: CallbackQuery, state: FSMContext):
     await state.update_data(kind=kind, prompt_id=cb.message.message_id)
     await show(cb.message, text, kb([[btn("❌ Отмена", "cap")]]), True)
     await cb.answer()
+
+
+def record_money(kind, amount, note):
+    """Записывает трату (out) или вложение (in). Возвращает текст ошибки или None."""
+    cap = capital()
+    if cap is None:
+        return "Сначала введи деньги на руках в разделе «💰 Капитал»."
+    if kind == "out" and amount > cap["cash"]:
+        return (f"На руках только {money_text(cap['cash'])}. Напиши сумму поменьше "
+                "или сначала поправь деньги на руках.")
+    ensure_snapshot()  # если начался новый месяц, запомнить капитал до этого движения
+    add_money(kind, -amount if kind == "out" else amount, note)
+    return None
 
 
 @dp.message(MoneyForm.waiting, F.text, ~F.text.startswith("/"))
@@ -4778,22 +4815,14 @@ async def on_money(message: Message, state: FSMContext, bot: Bot):
         cap = capital()
         if kind == "start":
             start_money(amount)
-        elif cap is None:
-            await state.clear()
-            await message.answer("Сначала введи деньги на руках в разделе «💰 Капитал».")
-            return
-        else:
-            ensure_snapshot()  # если начался новый месяц, запомнить капитал до этого движения
-            if kind == "out":
-                if amount > cap["cash"]:
-                    await message.answer(f"На руках только {money_text(cap['cash'])}. Напиши сумму поменьше "
-                                         "или сначала поправь деньги на руках.")
-                    return
-                add_money("out", -amount, note)
-            elif kind == "in":
-                add_money("in", amount, note)
-            elif round(amount - cap["cash"], 2):
-                add_money("fix", amount - cap["cash"], note)
+        elif kind in ("in", "out"):
+            error = record_money(kind, amount, note)
+            if error:
+                await message.answer(error)
+                return
+        elif cap is not None and round(amount - cap["cash"], 2):
+            ensure_snapshot()
+            add_money("fix", amount - cap["cash"], note)
     await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
     await state.clear()
     await show_capital(message, edit=False)
@@ -5078,7 +5107,7 @@ async def cmd_backup(message: Message, state: FSMContext, bot: Bot):
     except Exception:
         logging.exception("Не получилось обновить копию базы")
         text = "❌ Не получилось обновить копию базы. Попробуй ещё раз чуть позже."
-    await message.answer(text + "\n\n" + HOME_TEXT, reply_markup=main_menu())
+    await message.answer(text + "\n\n" + home_text(), reply_markup=main_menu())
 
 
 @dp.message(F.document, F.caption, F.caption.startswith("/restore"))
@@ -5122,7 +5151,7 @@ async def on_restore(message: Message, state: FSMContext, bot: Bot):
     _ICON_CACHE.clear()
     await message.answer(f"✅ База восстановлена: деталей в ней {parts}.\n"
                          f"Прежняя база сохранена в файл {keep.name}.")
-    await message.answer(HOME_TEXT, reply_markup=main_menu())
+    await message.answer(home_text(), reply_markup=main_menu())
 
 
 async def daily_backup_once(bot):
@@ -5157,6 +5186,55 @@ async def daily_backup(bot):
         except Exception:
             logging.exception("Ошибка ежедневной копии")
         await asyncio.sleep(600)
+
+
+# --- деньги свободным сообщением (с 0.9.2): «456» или «456 бензин» -> трата или вложение? ----------
+# Срабатывает, только если бот сейчас ничего не спрашивает: ответы на вопросы ловят обработчики выше.
+@dp.message(StateFilter(None), F.text.regexp(r"^\s*\d"))
+async def on_quick_money(message: Message, state: FSMContext):
+    parsed = parse_money(message.text)
+    if parsed is None or parsed[0] <= 0:
+        await message.answer("Не понял сумму 🤔 Чтобы записать деньги, напиши число, "
+                             "можно с пометкой: 456 или 456 бензин.")
+        return
+    if not money_started():
+        await message.answer("Чтобы записывать траты и вложения, сначала введи, сколько денег на руках сейчас.",
+                             reply_markup=kb([[btn("▶️ Ввести деньги на руках", "capm:start")]]))
+        return
+    amount, note = parsed
+    sent = await message.answer(
+        f"💵 <b>{money_text(amount)}</b>" + (f" · {esc(note)}" if note else "") + "\n\nЭто трата или вложение?",
+        reply_markup=kb([[btn("➖ Трата", "qm:out"), btn("➕ Вложение", "qm:in")], [btn("❌ Отмена", "qm:no")]]))
+    quick = dict((await state.get_data()).get("quick") or {})
+    quick[sent.message_id] = parsed  # у каждого вопроса своя сумма: можно написать несколько подряд
+    await state.update_data(quick=quick)
+
+
+@dp.callback_query(F.data.startswith("qm:"))
+async def cb_quick_money(cb: CallbackQuery, state: FSMContext):
+    kind = cb.data.split(":")[1]
+    quick = dict((await state.get_data()).get("quick") or {})
+    parsed = quick.pop(cb.message.message_id, None)
+    if kind == "no":
+        await state.update_data(quick=quick)
+        await show(cb.message, "Отменено, ничего не записано.", kb([[btn("🏠 Главное меню", "home")]]), True)
+        await cb.answer()
+        return
+    if parsed is None or kind not in ("in", "out"):
+        await cb.answer("Вопрос устарел. Напиши сумму ещё раз.", show_alert=True)
+        return
+    error = record_money(kind, *parsed)
+    if error:
+        await cb.answer(error, show_alert=True)
+        return
+    await state.update_data(quick=quick)
+    move, cap = list_money()[0], capital()
+    await show(cb.message,
+               f"✅ Записал\n{esc(money_line(move))}\n\n💵 Наличка: <b>{money_text(cap['cash'])}</b>\n"
+               f"💰 Капитал: <b>{money_text(cap['total'])}</b>",
+               kb([[btn("↩️ Удалить эту запись", f"capd:{move['id']}")],
+                   [btn("💰 Капитал", "cap"), btn("🏠 Главное меню", "home")]]), True)
+    await cb.answer("Записано")
 
 
 # Последний обработчик: ловит старые кнопки, которые уже ничего не делают
