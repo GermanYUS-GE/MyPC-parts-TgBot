@@ -18,6 +18,7 @@ import shutil
 import socket
 import sqlite3
 import sys
+import zlib
 from collections import defaultdict
 from contextlib import closing
 from contextvars import ContextVar
@@ -76,7 +77,7 @@ DB_PATH = DATA_DIR / "warehouse.db"
 # Автобэкап: раз в день в это время (по TZ_HOURS) бот тихо обновляет закреплённый файл базы
 BACKUP_HOUR = 23
 
-VERSION = "0.95"
+VERSION = "0.96"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -427,7 +428,7 @@ def db():
     return conn
 
 
-PART_COLS = "id, category, data, build_id, sold_price, sold_at, added_at, lot_id"
+PART_COLS = "id, category, data, build_id, sold_price, sold_at, added_at, lot_id, client_id"
 
 
 def init_db():
@@ -513,6 +514,29 @@ def init_db():
         for col, kind in (("sold_price", "REAL"), ("sold_at", "TEXT"), ("cost", "REAL")):
             if col not in bcols:
                 conn.execute(f"ALTER TABLE builds ADD COLUMN {col} {kind}")
+        # Клиенты (с 0.96): покупатель хранится у продажи (client_id), обращения отдельно.
+        # contacts — JSON [[вид, значение], ...]; money_id — доход за работу по обращению
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS clients ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "name TEXT NOT NULL, "
+            "contacts TEXT NOT NULL DEFAULT '[]', "
+            "source TEXT NOT NULL DEFAULT '', "
+            "note TEXT NOT NULL DEFAULT '', "
+            "created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS appeals ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "client_id INTEGER NOT NULL, "
+            "reason TEXT NOT NULL, "
+            "note TEXT NOT NULL DEFAULT '', "
+            "money_id INTEGER, "
+            "created_at TEXT NOT NULL)"
+        )
+        for table in ("parts", "builds"):
+            if "client_id" not in [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN client_id INTEGER")
         # С 0.7 статусов «готова/черновик» нет: все непроданные сборки просто «open»
         conn.execute("UPDATE builds SET status = 'open' WHERE status != 'sold'")
 
@@ -535,7 +559,8 @@ def set_added_at(part_id, day):
 def _row_to_part(row):
     return {"id": row["id"], "cat": row["category"], "data": json.loads(row["data"]),
             "build_id": row["build_id"], "sold_price": row["sold_price"], "sold_at": row["sold_at"],
-            "added_at": row["added_at"], "lot_id": row["lot_id"]}
+            "added_at": row["added_at"], "lot_id": row["lot_id"],
+            "client_id": row["client_id"]}
 
 
 def get_part(part_id):
@@ -585,7 +610,7 @@ def create_build():
         return build_id
 
 
-BUILD_COLS = "id, name, status, sold_price, sold_at, cost"
+BUILD_COLS = "id, name, status, sold_price, sold_at, cost, client_id"
 
 
 def get_build(build_id):
@@ -650,7 +675,7 @@ def sell_part(part_id, price):
 
 def unsell_part(part_id):
     with closing(db()) as conn, conn:
-        conn.execute("UPDATE parts SET sold_price = NULL, sold_at = NULL WHERE id = ?", (part_id,))
+        conn.execute("UPDATE parts SET sold_price = NULL, sold_at = NULL, client_id = NULL WHERE id = ?", (part_id,))
 
 
 def sell_build(build_id, price, cost):
@@ -667,7 +692,7 @@ def sell_build(build_id, price, cost):
 def unsell_build(build_id):
     with closing(db()) as conn, conn:
         conn.execute(
-            "UPDATE builds SET status = 'open', sold_price = NULL, sold_at = NULL, cost = NULL "
+            "UPDATE builds SET status = 'open', sold_price = NULL, sold_at = NULL, cost = NULL, client_id = NULL "
             "WHERE id = ?", (build_id,)
         )
 
@@ -951,7 +976,8 @@ def delete_setting(key):
 # продажа и её отмена меняют деньги сами, отдельно ничего записывать не нужно.
 MONEY_OUTSIDE = ("in", "out", "fix")  # деньги пришли или ушли мимо торговли: в рост капитала не входят
 # Расход бизнеса (kind "biz", с 0.95: такси, доставка, инструменты) сюда не входит, поэтому уменьшает рост
-MONEY_REMOVABLE = MONEY_OUTSIDE + ("biz",)
+# Доход за работу (kind "srv", с 0.96: ремонт, настройка) тоже не входит: он рост увеличивает
+MONEY_REMOVABLE = MONEY_OUTSIDE + ("biz", "srv")
 
 
 def assets():
@@ -1069,7 +1095,7 @@ def ensure_snapshot():
 
 def capital_months():
     """По месяцам: капитал в начале и в конце, вложено, взято, поправки, чистый рост
-    и расходы бизнеса (biz, они в росте уже учтены)."""
+    и расходы бизнеса и доход за работу (biz и srv, в росте уже учтены)."""
     snaps, cap = list_snapshots(), capital()
     out = []
     for i, snap in enumerate(snaps):
@@ -1079,6 +1105,7 @@ def capital_months():
         sums = {k: round(sum(m["amount"] for m in moves if m["kind"] == k), 2) for k in MONEY_OUTSIDE}
         out.append({"month": snap["month"], "day": snap["day"], "start": snap["total"], "end": end, **sums,
                     "biz": round(-sum(m["amount"] for m in moves if m["kind"] == "biz"), 2),
+                    "srv": round(sum(m["amount"] for m in moves if m["kind"] == "srv"), 2),
                     "growth": round(end - snap["total"] - sum(sums.values()), 2)})
     return out
 
@@ -1578,7 +1605,7 @@ def home_text():
         goods = cap["stock"] + cap["builds"]
     return (f"🖥 <b>Склад комплектующих</b>  <i>v{VERSION}</i>\n\n{cash}\n"
             f"📦 В деталях и сборках: <b>{money_text(goods)}</b>\n\n"
-            "<i>Напиши название, чтобы найти деталь, или «такси 20», чтобы записать расход.</i>")
+            "<i>Напиши название детали или имя клиента, чтобы найти, или «такси 20», чтобы записать расход.</i>")
 
 
 def main_menu():
@@ -1587,6 +1614,7 @@ def main_menu():
         [btn("💰 Капитал" + (f": {money_text(cap['total'])}" if cap else ""), "cap")],
         [btn("🧩 Комплектующие", "parts")],
         [btn("🛠 Сборки", "builds")],
+        [btn("👥 Клиенты", "k:list:0")],
         [btn("📜 История и статистика", "hist")],
         [btn("💾 Резервная копия", "bk")],
     ])
@@ -1666,7 +1694,8 @@ async def show_card(message, part_id, edit):
             + speed_lines(cost, part["sold_price"], part_days(part)))
         if part_price(part) is None:
             text += "\n<i>Цена закупки не была указана, считается 0</i>"
-        markup = kb([
+        text += "\n" + buyer_line(part["client_id"])
+        markup = kb(buyer_rows(f"p:{part_id}", part["client_id"]) + [
             [btn("↩️ Отменить продажу", f"unsell:{part_id}")],
             [btn("🗑 Удалить из истории", f"hdel:{part_id}")],
             [btn("⬅️ К истории", "hp")],
@@ -1918,6 +1947,7 @@ async def show_build(message, build_id, edit):
     if sold:
         lines += sale_lines(total, build["sold_price"] or 0, build["sold_at"])
         lines += speed_lines(total, build["sold_price"] or 0, build_days(build, parts), average=True)
+        lines.append(buyer_line(build["client_id"]))
     else:
         lines.append(f"💰 <b>Себестоимость: {money_text(total)}</b>")
         if price_hint(total):
@@ -1933,6 +1963,7 @@ async def show_build(message, build_id, edit):
         cat = CATEGORIES[p["cat"]]
         rows.append([icon_btn(p["cat"], title_in_build(p), f"view:{p['id']}")])
     if sold:
+        rows += buyer_rows(f"b:{build_id}", build["client_id"])
         rows.append([btn("↩️ Отменить продажу", f"bunsell:{build_id}")])
         rows.append([btn("🗑 Удалить из истории", f"bhdel:{build_id}")])
         rows.append([btn("⬅️ К истории сборок", "hb")])
@@ -2514,6 +2545,7 @@ MENU_BUTTON_TEXT = f"Кнопка «{MENU_BUTTON}» внизу всегда от
 BOT_COMMANDS = [
     BotCommand(command="menu", description="Главное меню"),
     BotCommand(command="capital", description="Капитал и деньги на руках"),
+    BotCommand(command="clients", description="Клиенты"),
     BotCommand(command="backup", description="Обновить копию базы"),
     BotCommand(command="test", description="Тестовый режим: включить или выйти"),
     BotCommand(command="start", description="Перезапуск и кнопка «Меню»"),
@@ -3037,6 +3069,7 @@ async def finish_sale(message, data, price, edit):
             await message.answer("Не получилось: деталь уже в сборке, продана или удалена.")
             return
         await show_card(message, target, edit=edit)
+        await ask_buyer(message, f"p:{target}")
     else:
         build = get_build(data["item_id"])
         if build is None or build["status"] == "sold":
@@ -3044,6 +3077,7 @@ async def finish_sale(message, data, price, edit):
             return
         sell_build(data["item_id"], price, build_costs(data["item_id"])["total"])
         await show_build(message, data["item_id"], edit=edit)
+        await ask_buyer(message, f"b:{data['item_id']}")
 
 
 @dp.message(Sale.waiting, F.text, ~F.text.startswith("/"))
@@ -3513,14 +3547,14 @@ def sales_in(start, end):
     return b_items, p_items
 
 
-def business_expenses_in(start, end):
-    """Сумма расходов бизнеса за период. start=None: с самого начала."""
+def money_in(kind, start, end):
+    """Сумма движений одного вида за период. start=None: с самого начала."""
     with closing(db()) as conn:
         total = conn.execute(
-            "SELECT COALESCE(SUM(amount), 0) FROM money WHERE kind = 'biz' "
+            "SELECT COALESCE(SUM(amount), 0) FROM money WHERE kind = ? "
             "AND substr(created_at, 1, 10) BETWEEN ? AND ?",
-            (start.isoformat() if start else "", end.isoformat())).fetchone()[0]
-    return round(-total, 2)
+            (kind, start.isoformat() if start else "", end.isoformat())).fetchone()[0]
+    return round(total, 2)
 
 
 def sale_days_in(start, end):
@@ -3595,11 +3629,16 @@ async def show_stats(message, mode, anchor, edit):
         days = sale_days_in(start, end)
         if days:
             lines.append(f"⏱ Средний срок продажи: {round(sum(days) / len(days))} дн.")
-    spent = business_expenses_in(None if mode == "a" else start, end)
-    if spent:
-        profit = sum(s - c for c, s in all_items)
-        lines += ["", f"🧾 Расходы бизнеса: {money_text(spent)}",
-                  f"Прибыль после расходов: <b>{profit_text(profit - spent) or '0'}</b>"]
+    since = None if mode == "a" else start
+    spent, service = -money_in("biz", since, end), money_in("srv", since, end)
+    if spent or service:
+        lines.append("")
+        if service:
+            lines.append(f"🔧 Услуги: +{money_text(service)}")
+        if spent:
+            lines.append(f"🧾 Расходы бизнеса: {money_text(spent)}")
+        total = sum(s - c for c, s in all_items) + service - spent
+        lines.append(f"Прибыль с их учётом: <b>{profit_text(total) or '0'}</b>")
 
     rows = []
     if mode in ("m", "w"):
@@ -4683,7 +4722,7 @@ async def cb_lot_delete_ok(cb: CallbackQuery, state: FSMContext):
 MONEY_FIELD = field("money", "Сумма", "number", minimum=0)
 MARGIN_FIELD = field("margin", "Целевая маржа", "number", minimum=1, maximum=90)
 MONEY_KINDS = {"start": "🏁 Стартовая сумма", "in": "➕ Вложение", "out": "➖ Личная трата",
-               "biz": "🧾 Расход бизнеса", "fix": "✏️ Поправка", "loss": "💥 Списано"}
+               "biz": "🧾 Расход бизнеса", "srv": "🔧 Доход за работу", "fix": "✏️ Поправка", "loss": "💥 Списано"}
 MONEY_RE = re.compile(r"(\d{1,3}(?: \d{3})+|\d+)([.,]\d{1,2})?(?:\s+(.*))?", re.S)
 MONEY_LIMIT = 20  # сколько последних движений показывать
 
@@ -4758,6 +4797,8 @@ async def show_capital(message, edit):
             lines.append(f"<i>Отдельно от роста: {outside_text(month)}</i>")
         if month["biz"]:
             lines.append(f"🧾 Расходы бизнеса: {money_text(month['biz'])} <i>(в росте уже вычтены)</i>")
+        if month["srv"]:
+            lines.append(f"🔧 Доход за работу: {money_text(month['srv'])} <i>(в росте уже учтён)</i>")
         rows = [
             [btn("🧾 Расход бизнеса", "capm:biz")],
             [btn("➖ Личная трата", "capm:out"), btn("➕ Вложение", "capm:in")],
@@ -4822,7 +4863,8 @@ async def cb_money_ask(cb: CallbackQuery, state: FSMContext):
 
 
 def record_money(kind, amount, note):
-    """Записывает личную трату (out), расход бизнеса (biz) или вложение (in). Возвращает текст ошибки или None."""
+    """Записывает личную трату (out), расход бизнеса (biz), вложение (in)
+    или доход за работу (srv). Возвращает текст ошибки или None."""
     cap = capital()
     if cap is None:
         return "Сначала введи деньги на руках в разделе «💰 Капитал»."
@@ -4830,7 +4872,7 @@ def record_money(kind, amount, note):
         return (f"На руках только {money_text(cap['cash'])}. Напиши сумму поменьше "
                 "или сначала поправь деньги на руках.")
     ensure_snapshot()  # если начался новый месяц, запомнить капитал до этого движения
-    add_money(kind, amount if kind == "in" else -amount, note)
+    add_money(kind, amount if kind in ("in", "srv") else -amount, note)
     return None
 
 
@@ -4929,6 +4971,8 @@ async def cb_capital_months(cb: CallbackQuery, state: FSMContext):
                   f"{money_text(row['start'])} → {money_text(row['end'])}"]
         if row["biz"]:
             lines.append(f"🧾 расходы бизнеса {money_text(row['biz'])}")
+        if row["srv"]:
+            lines.append(f"🔧 доход за работу {money_text(row['srv'])}")
         if outside_text(row):
             lines.append(outside_text(row))
     if not months:
@@ -5228,6 +5272,757 @@ async def daily_backup(bot):
         await asyncio.sleep(600)
 
 
+# ---------------------------------------------------------------------------
+# КЛИЕНТЫ (с 0.96): кто купил, как связаться, откуда пришёл, с чем обращался
+# Покупка — продажа с client_id (parts или builds). Обращение — строка в appeals, у него может быть
+# доход за работу (money, kind "srv"). Все кнопки раздела начинаются с «k:».
+# ---------------------------------------------------------------------------
+CONTACT_KINDS = {"phone": ("📞", "Телефон"), "tg": ("✈️", "Telegram"), "fb": ("📘", "Facebook"), "other": ("💬", "Другое")}
+CLIENT_SOURCES = ["Facebook Marketplace", "MyMarket.ge", "Unlim.ge", "Знакомые", "Telegram-барахолка"]
+APPEAL_REASONS = ["❓ Вопрос", "🔧 Ремонт", "⬆️ Апгрейд", "🛡 Гарантия"]
+CLIENTS_PAGE = 10
+
+
+class ClientForm(StatesGroup):
+    waiting = State()  # какой ответ ждём, лежит в step: name/contact/source/note/reason/anote/amoney
+
+
+def _row_to_client(row):
+    return {"id": row["id"], "name": row["name"], "contacts": json.loads(row["contacts"]),
+            "source": row["source"], "note": row["note"], "created_at": row["created_at"]}
+
+
+def get_client(client_id):
+    with closing(db()) as conn:
+        row = conn.execute("SELECT * FROM clients WHERE id = ?", (client_id or 0,)).fetchone()
+    return _row_to_client(row) if row else None
+
+
+def all_clients():
+    with closing(db()) as conn:
+        return [_row_to_client(r) for r in conn.execute("SELECT * FROM clients ORDER BY id DESC")]
+
+
+def add_client(name):
+    with closing(db()) as conn, conn:
+        return conn.execute("INSERT INTO clients (name, created_at) VALUES (?, ?)", (name, now_text())).lastrowid
+
+
+def update_client(client_id, key, value):
+    if key not in ("name", "contacts", "source", "note"):
+        raise ValueError(key)
+    if key == "contacts":
+        value = json.dumps(value, ensure_ascii=False)
+    with closing(db()) as conn, conn:
+        conn.execute(f"UPDATE clients SET {key} = ? WHERE id = ?", (value, client_id))
+
+
+def delete_client(client_id):
+    """Продажи и деньги остаются, покупатель становится неизвестным."""
+    with closing(db()) as conn, conn:
+        conn.execute("UPDATE parts SET client_id = NULL WHERE client_id = ?", (client_id,))
+        conn.execute("UPDATE builds SET client_id = NULL WHERE client_id = ?", (client_id,))
+        conn.execute("DELETE FROM appeals WHERE client_id = ?", (client_id,))
+        conn.execute("DELETE FROM clients WHERE id = ?", (client_id,))
+
+
+def list_sales():
+    """Все продажи (p — деталь, b — сборка), новые первыми."""
+    out = [{"key": f"p:{p['id']}", "at": p["sold_at"], "title": title_in_build(p), "cost": part_price(p) or 0,
+            "price": p["sold_price"], "client_id": p["client_id"]} for p in list_sold_parts()]
+    out += [{"key": f"b:{b['id']}", "at": b["sold_at"], "title": b["name"], "cost": b["cost"] or 0,
+             "price": b["sold_price"] or 0, "client_id": b["client_id"]} for b in list_sold_builds()]
+    return sorted(out, key=lambda s: str(s["at"]), reverse=True)
+
+
+def get_sale(key):
+    """Продажа по ключу «p:12» или «b:3». None, если её нет или она отменена."""
+    kind, item_id = key.split(":")
+    if kind == "p":
+        p = get_part(int(item_id))
+        if p is None or p["sold_price"] is None:
+            return None
+        return {"key": key, "title": title_in_build(p), "price": p["sold_price"], "client_id": p["client_id"]}
+    b = get_build(int(item_id))
+    if b is None or b["status"] != "sold":
+        return None
+    return {"key": key, "title": b["name"], "price": b["sold_price"] or 0, "client_id": b["client_id"]}
+
+
+def set_buyer(key, client_id):
+    kind, item_id = key.split(":")
+    with closing(db()) as conn, conn:
+        conn.execute(f"UPDATE {'parts' if kind == 'p' else 'builds'} SET client_id = ? WHERE id = ?",
+                     (client_id, int(item_id)))
+
+
+APPEAL_SQL = ("SELECT a.id, a.client_id, a.reason, a.note, a.created_at, a.money_id, m.amount AS paid "
+              "FROM appeals a LEFT JOIN money m ON m.id = a.money_id AND m.kind = 'srv' ")
+
+
+def list_appeals():
+    with closing(db()) as conn:
+        return [dict(r) for r in conn.execute(APPEAL_SQL + "ORDER BY a.created_at DESC, a.id DESC")]
+
+
+def get_appeal(appeal_id):
+    with closing(db()) as conn:
+        row = conn.execute(APPEAL_SQL + "WHERE a.id = ?", (appeal_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def add_appeal(client_id, reason):
+    with closing(db()) as conn, conn:
+        return conn.execute("INSERT INTO appeals (client_id, reason, created_at) VALUES (?, ?, ?)",
+                            (client_id, reason, now_text())).lastrowid
+
+
+def update_appeal(appeal_id, key, value):
+    if key not in ("note", "money_id"):
+        raise ValueError(key)
+    with closing(db()) as conn, conn:
+        conn.execute(f"UPDATE appeals SET {key} = ? WHERE id = ?", (value, appeal_id))
+
+
+def delete_appeal(appeal):
+    """Удаляет обращение и его доход. Доход прошлых месяцев уже вошёл в капитал: он остаётся."""
+    removable = {m["id"] for m in removable_moves()}
+    with closing(db()) as conn, conn:
+        conn.execute("DELETE FROM appeals WHERE id = ?", (appeal["id"],))
+        if appeal["money_id"] in removable:
+            conn.execute("DELETE FROM money WHERE id = ?", (appeal["money_id"],))
+
+
+def client_stats():
+    """{id клиента: покупки, обращения и итоги}. Есть у каждого клиента."""
+    out = {c["id"]: {"client": c, "sales": [], "appeals": []} for c in all_clients()}
+    for sale in list_sales():
+        if sale["client_id"] in out:
+            out[sale["client_id"]]["sales"].append(sale)
+    for appeal in list_appeals():
+        if appeal["client_id"] in out:
+            out[appeal["client_id"]]["appeals"].append(appeal)
+    for s in out.values():
+        s["bought"] = round(sum(x["price"] for x in s["sales"]), 2)
+        s["paid"] = round(sum(a["paid"] or 0 for a in s["appeals"]), 2)
+        s["earned"] = round(sum(x["price"] - x["cost"] for x in s["sales"]) + s["paid"], 2)
+        s["days"] = len({str(x["at"])[:10] for x in s["sales"]})  # две покупки в один день — один визит
+        s["last"] = max([str(x["at"]) for x in s["sales"]] + [a["created_at"] for a in s["appeals"]]
+                        + [s["client"]["created_at"]])
+    return out
+
+
+def plural(n, one, few, many):
+    if n % 10 == 1 and n % 100 != 11:
+        return f"{n} {one}"
+    return f"{n} {few if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14) else many}"
+
+
+def custom_sources():
+    try:
+        return [str(x) for x in json.loads(get_setting_text("client_sources") or "[]")]
+    except ValueError:
+        return []
+
+
+def text_key(text):
+    """Короткая метка текста для кнопки: в отличие от номера в списке не съезжает, если список изменился."""
+    return f"{zlib.crc32(text.encode()):08x}"
+
+
+def contact_key(contact):
+    return text_key(":".join(contact))
+
+
+def contact_text(contact):
+    kind, value = contact
+    icon, title = CONTACT_KINDS.get(kind, CONTACT_KINDS["other"])
+    return f"{icon} {title}: {value}" if kind == "fb" else f"{icon} {value}"
+
+
+def guess_contact(text):
+    if text.startswith("@") or "t.me/" in text.lower():
+        return "tg"
+    if "facebook.com" in text.lower() or "fb.com" in text.lower():
+        return "fb"
+    if re.fullmatch(r"\+?[\d\s()\-]{5,}", text):
+        return "phone"
+    return "other"
+
+
+def search_clients(query):
+    """По имени и контактам. Номер телефона можно писать частью и с любыми пробелами."""
+    low = query.lower().replace("ё", "е")
+    words = [w for w in map(search_word_re, low.split()) if w]
+    digits = re.sub(r"\D", "", query) if re.fullmatch(r"\+?[\d\s()\-]+", query.strip()) else ""
+    if not words or len(re.sub(r"[\W_]", "", low)) < 2:
+        return []
+    out = []
+    for c in all_clients():
+        text = "\n".join([c["name"]] + [v for _, v in c["contacts"]]).lower().replace("ё", "е")
+        phones = [re.sub(r"\D", "", v) for k, v in c["contacts"] if k == "phone"]
+        if all(w.search(text) for w in words) or (len(digits) >= 4 and any(digits in p for p in phones)):
+            out.append(c)
+    return out
+
+
+# --- экраны ---
+def client_button(s, data):
+    label = s["client"]["name"]
+    if s["sales"]:
+        label += " · " + plural(len(s["sales"]), "покупка", "покупки", "покупок")
+    return btn(f"👤 {label} · {day_text(s['last'])}", data)
+
+
+def page_rows(items, page, prefix):
+    """Кусок списка для страницы и кнопки ◀ ▶."""
+    pages = max(1, math.ceil(len(items) / CLIENTS_PAGE))
+    page = min(max(page, 0), pages - 1)
+    nav = []
+    if page > 0:
+        nav.append(btn("◀", f"{prefix}:{page - 1}"))
+    if page < pages - 1:
+        nav.append(btn("▶", f"{prefix}:{page + 1}"))
+    return items[page * CLIENTS_PAGE:(page + 1) * CLIENTS_PAGE], ([nav] if nav else [])
+
+
+async def show_clients(message, edit, page=0):
+    stats = sorted(client_stats().values(), key=lambda s: (s["last"], s["client"]["id"]), reverse=True)
+    lines = ["👥 <b>Клиенты</b>"]
+    if stats:
+        lines += [f"Всего: {len(stats)} · купили повторно: {sum(s['days'] > 1 for s in stats)}", "",
+                  "<i>Сверху те, с кем общался последними. Найти клиента можно и сообщением: "
+                  "имя или часть номера.</i>"]
+    else:
+        lines += ["", "Пока никого нет. Добавь первого клиента или укажи покупателя при продаже."]
+    part, nav = page_rows(stats, page, "k:list")
+    rows = [[btn("➕ Новый клиент", "k:new")]] + [[client_button(s, f"k:card:{s['client']['id']}")] for s in part] + nav
+    if stats:
+        rows.append([btn("📊 Откуда приходят", "k:stat")])
+    rows.append([btn("⬅️ Назад", "home")])
+    await show(message, "\n".join(lines), kb(rows), edit)
+
+
+def client_events(s):
+    """Покупки и обращения одной лентой: (когда, строка, данные кнопки)."""
+    out = [(str(x["at"]), f"💵 {x['title']} → {money_text(x['price'])}",
+            ("f:view:" if x["key"][0] == "p" else "f:bld:") + x["key"][2:]) for x in s["sales"]]
+    for a in s["appeals"]:
+        text = a["reason"] + (f": {a['note']}" if a["note"] else "")
+        out.append((a["created_at"], text + (f" (+{money_text(a['paid'])})" if a["paid"] else ""), f"k:app:{a['id']}"))
+    return sorted(out, key=lambda e: e[0], reverse=True)
+
+
+def cut(text, size):
+    return text if len(text) <= size else text[:size - 1] + "…"
+
+
+async def show_client(message, client_id, edit):
+    s = client_stats().get(client_id)
+    if s is None:
+        await show(message, "Клиент не найден (возможно, уже удалён).", kb([[btn("⬅️ К клиентам", "k:list:0")]]), edit)
+        return
+    c = s["client"]
+    lines = [f"👤 <b>{esc(c['name'])}</b>"] + [esc(contact_text(x)) for x in c["contacts"]]
+    if c["source"]:
+        lines.append(f"📍 Откуда: {esc(c['source'])}")
+    if c["note"]:
+        lines.append(f"📝 {esc(c['note'])}")
+    lines += ["", f"💵 Покупок: {len(s['sales'])}" + (f" · на {money_text(s['bought'])}" if s["sales"] else "")]
+    counts = defaultdict(int)
+    for a in s["appeals"]:
+        counts[a["reason"]] += 1
+    top = sorted(counts.items(), key=lambda x: -x[1])[:5]
+    lines.append(f"💬 Обращений: {len(s['appeals'])}"
+                 + (" (" + ", ".join(f"{esc(r)} {n}" for r, n in top) + ")" if top else ""))
+    if s["sales"] or s["paid"]:
+        lines.append(f"📈 Заработал: <b>{profit_text(s['earned']) or '0'}</b>"
+                     + (f", из них за работу {money_text(s['paid'])}" if s["paid"] else ""))
+    events = client_events(s)
+    if events:
+        lines += ["", "🕓 <b>История</b>"]
+        lines += [f"{day_text(at)} {esc(cut(text, 120))}" for at, text, _ in events[:8]]
+    rows = [[btn("➕ Обращение", f"k:ask:{client_id}"), btn("🔗 Привязать продажу", f"k:sales:{client_id}:0")]]
+    if events:
+        rows.append([btn(f"🕓 Открыть историю ({len(events)})", f"k:hist:{client_id}:0")])
+    rows.append([btn("✏️ Изменить", f"k:edit:{client_id}"), btn("⬅️ К клиентам", "k:list:0")])
+    await show(message, "\n".join(lines), kb(rows), edit)
+
+
+async def client_ask(message, state, step, text, rows, edit, **data):
+    """Задаёт вопрос и ждёт ответ текстом. Прежний недописанный вопрос забывается."""
+    await state.clear()
+    sent = await show(message, text, kb(rows), edit)
+    await state.set_state(ClientForm.waiting)
+    await state.update_data(step=step, prompt_id=sent.message_id, **data)
+
+
+async def ask_client_name(message, state, edit, sale=""):
+    back = f"k:who:{sale}" if sale else "k:list:0"
+    await client_ask(message, state, "name", "👤 <b>Новый клиент</b>\n\nКак зовут?", [[btn("❌ Отмена", back)]], edit, sale=sale)
+
+
+async def ask_contacts(message, state, client_id, new, edit):
+    """new=1: шаг добавления нового клиента, 0: правка из карточки."""
+    c = get_client(client_id)
+    lines = [f"👤 <b>{esc(c['name'])}</b>", ""] + [esc(contact_text(x)) for x in c["contacts"]]
+    lines.append("Добавить ещё контакт?" if c["contacts"] else "Как связаться?")
+    lines.append("<i>Выбери кнопкой или сразу напиши: номер, @ник, имя в Facebook.</i>")
+    rows = chunk([btn(f"{icon} {title}", f"k:ckind:{client_id}:{new}:{kind}")
+                  for kind, (icon, title) in CONTACT_KINDS.items()], 2)
+    rows += [[btn(f"🗑 {cut(contact_text(x), 40)}", f"k:cdel:{client_id}:{new}:{contact_key(x)}")] for x in c["contacts"]]
+    if new:
+        rows.append([btn("➡️ Дальше" if c["contacts"] else "Пропустить", f"k:src:{client_id}")])
+    else:
+        rows.append([btn("✅ Готово", f"k:card:{client_id}")])
+    await client_ask(message, state, "contact", "\n".join(lines), rows, edit, client_id=client_id, new=new, kind=None)
+
+
+async def ask_source(message, state, client_id, edit):
+    rows = chunk([btn(x, f"k:srcset:{client_id}:{text_key(x)}") for x in CLIENT_SOURCES + custom_sources()], 2)
+    rows.append([btn("Пропустить", f"k:card:{client_id}")])
+    await client_ask(message, state, "source",
+                     f"👤 <b>{esc(get_client(client_id)['name'])}</b>\n\nОткуда пришёл в первый раз?\n"
+                     "<i>Нет в списке? Напиши свой вариант, он запомнится и станет кнопкой.</i>",
+                     rows, edit, client_id=client_id)
+
+
+def appeal_head(appeal):
+    client = get_client(appeal["client_id"])
+    return f"💬 <b>{esc(client['name'] if client else '—')}</b> · {esc(appeal['reason'])}"
+
+
+async def ask_appeal_note(message, state, appeal_id, edit):
+    await client_ask(message, state, "anote",
+                     f"{appeal_head(get_appeal(appeal_id))}\n\nЧто случилось или что спросил? Напиши коротко.",
+                     [[btn("Пропустить", f"k:amoney:{appeal_id}")], [btn("❌ Не записывать", f"k:adelok:{appeal_id}")]],
+                     edit, appeal_id=appeal_id)
+
+
+async def ask_appeal_money(message, state, appeal_id, edit):
+    appeal = get_appeal(appeal_id)
+    if not money_started() or appeal["paid"]:  # записать доход некуда или он уже записан
+        await state.clear()
+        await show_client(message, appeal["client_id"], edit)
+        return
+    await client_ask(message, state, "amoney",
+                     f"{appeal_head(appeal)}\n\nВзял деньги за работу? Напиши сумму, например 50.",
+                     [[btn("Нет, бесплатно", f"k:card:{appeal['client_id']}")]], edit, appeal_id=appeal_id)
+
+
+async def ask_buyer(message, key):
+    """Вопрос после продажи. Продажа уже записана, поэтому отвечать не обязательно."""
+    sale = get_sale(key)
+    rows = [[btn("👤 Выбрать клиента", f"k:pick:{key}:0")]] if all_clients() else []
+    rows += [[btn("➕ Новый клиент", f"k:newfor:{key}")], [btn("🚶 Неизвестный", f"k:buyer:{key}:0")]]
+    await show(message, f"✅ Продано: <b>{esc(sale['title'])}</b> за {money_text(sale['price'])}\n\nКому?", kb(rows), False)
+
+
+def buyer_line(client_id):
+    client = get_client(client_id)
+    return f"👤 Покупатель: {esc(client['name']) if client else 'неизвестен'}"
+
+
+def buyer_rows(key, client_id):
+    """Кнопки покупателя в карточке продажи."""
+    client = get_client(client_id)
+    if client is None:
+        return [[btn("🔗 Указать покупателя", f"k:who:{key}")]]
+    return [[btn(f"👤 {cut(client['name'], 30)}", f"k:card:{client['id']}"), btn("🔄 Сменить покупателя", f"k:who:{key}")]]
+
+
+# --- кнопки ---
+def client_cb(action, args=""):
+    """Фильтр кнопки раздела: k:<action> и точный вид остального. Чужое уйдёт в «Кнопка устарела»."""
+    return F.data.regexp(rf"^k:{action}{args}$")
+
+
+SALE_ARG = r":[pb]:\d+"
+GONE = "Уже удалено. Открой «👥 Клиенты» заново"
+
+
+async def client_exists(cb, client_id):
+    if get_client(client_id) is None:
+        await cb.answer(GONE, show_alert=True)
+        return False
+    return True
+
+
+async def sale_exists(cb, key):
+    if get_sale(key) is None:
+        await cb.answer("Этой продажи уже нет: её отменили или стёрли", show_alert=True)
+        return False
+    return True
+
+
+@dp.message(Command("clients"))
+async def cmd_clients(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    await state.clear()
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))  # недописанный вопрос
+    await show_clients(message, edit=False)
+
+
+@dp.callback_query(client_cb("list", r":\d+"))
+async def cb_clients(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_clients(cb.message, True, int(cb.data.split(":")[2]))
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("card", r":\d+"))
+async def cb_client(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_client(cb.message, int(cb.data.split(":")[2]), edit=True)
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("new"))
+async def cb_client_new(cb: CallbackQuery, state: FSMContext):
+    await ask_client_name(cb.message, state, edit=True)
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("newfor", SALE_ARG))
+async def cb_client_new_for(cb: CallbackQuery, state: FSMContext):
+    key = cb.data.split(":", 2)[2]
+    if await sale_exists(cb, key):
+        await ask_client_name(cb.message, state, edit=True, sale=key)
+        await cb.answer()
+
+
+@dp.callback_query(client_cb("ckind", r":\d+:[01]:\w+"))
+async def cb_contact_kind(cb: CallbackQuery, state: FSMContext):
+    _, _, client_id, new, kind = cb.data.split(":")
+    if not await client_exists(cb, int(client_id)):
+        return
+    text = {"phone": "📞 Напиши номер телефона.", "tg": "✈️ Напиши ник в Telegram, например @giorgi.",
+            "fb": "📘 Напиши имя в Facebook или пришли ссылку."}.get(kind, "💬 Напиши, как связаться.")
+    await client_ask(cb.message, state, "contact", text, [[btn("⬅️ Назад", f"k:cont:{client_id}:{new}")]], True,
+                     client_id=int(client_id), new=int(new), kind=kind)
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("cont", r":\d+:[01]"))
+async def cb_contacts(cb: CallbackQuery, state: FSMContext):
+    client_id, new = map(int, cb.data.split(":")[2:])
+    if await client_exists(cb, client_id):
+        await ask_contacts(cb.message, state, client_id, new, edit=True)
+        await cb.answer()
+
+
+@dp.callback_query(client_cb("cdel", r":\d+:[01]:\w+"))
+async def cb_contact_delete(cb: CallbackQuery, state: FSMContext):
+    _, _, client_id, new, key = cb.data.split(":")
+    client_id = int(client_id)
+    if not await client_exists(cb, client_id):
+        return
+    contacts = get_client(client_id)["contacts"]
+    update_client(client_id, "contacts", [x for x in contacts if contact_key(x) != key])
+    await ask_contacts(cb.message, state, client_id, int(new), edit=True)
+    await cb.answer("Контакт удалён")
+
+
+@dp.callback_query(client_cb("src", r":\d+"))
+async def cb_source(cb: CallbackQuery, state: FSMContext):
+    client_id = int(cb.data.split(":")[2])
+    if await client_exists(cb, client_id):
+        await ask_source(cb.message, state, client_id, edit=True)
+        await cb.answer()
+
+
+@dp.callback_query(client_cb("srcset", r":\d+:\w+"))
+async def cb_source_set(cb: CallbackQuery, state: FSMContext):
+    _, _, client_id, key = cb.data.split(":")
+    source = next((x for x in CLIENT_SOURCES + custom_sources() if text_key(x) == key), None)
+    if not await client_exists(cb, int(client_id)):
+        return
+    if source is None:
+        await cb.answer("Этого варианта уже нет в списке", show_alert=True)
+        return
+    await state.clear()
+    update_client(int(client_id), "source", source)
+    await show_client(cb.message, int(client_id), edit=True)
+    await cb.answer("Сохранено")
+
+
+@dp.callback_query(client_cb("edit", r":\d+"))
+async def cb_client_edit(cb: CallbackQuery, state: FSMContext):
+    client_id = int(cb.data.split(":")[2])
+    if not await client_exists(cb, client_id):
+        return
+    await state.clear()
+    await show(cb.message, f"✏️ <b>{esc(get_client(client_id)['name'])}</b>\n\nЧто изменить?", kb([
+        [btn("👤 Имя", f"k:name:{client_id}"), btn("📞 Контакты", f"k:cont:{client_id}:0")],
+        [btn("📍 Откуда пришёл", f"k:src:{client_id}"), btn("📝 Заметка", f"k:note:{client_id}")],
+        [btn("🗑 Удалить клиента", f"k:del:{client_id}")],
+        [btn("⬅️ Назад", f"k:card:{client_id}")]]), True)
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("(?:name|note)", r":\d+"))
+async def cb_client_text(cb: CallbackQuery, state: FSMContext):
+    _, step, client_id = cb.data.split(":")
+    if not await client_exists(cb, int(client_id)):
+        return
+    c = get_client(int(client_id))
+    text = (f"👤 Сейчас: <b>{esc(c['name'])}</b>\n\nНапиши новое имя." if step == "name" else
+            f"📝 Заметка: {esc(c['note']) or 'пусто'}\n\nНапиши новую. Чтобы стереть, отправь минус: -")
+    await client_ask(cb.message, state, step, text, [[btn("❌ Отмена", f"k:card:{client_id}")]], True,
+                     client_id=int(client_id))
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("(?:del|delok)", r":\d+"))
+async def cb_client_delete(cb: CallbackQuery, state: FSMContext):
+    _, action, client_id = cb.data.split(":")
+    client_id = int(client_id)
+    if not await client_exists(cb, client_id):
+        return
+    await state.clear()
+    if action == "delok":
+        delete_client(client_id)
+        await show_clients(cb.message, True)
+        await cb.answer("Клиент удалён")
+        return
+    s = client_stats()[client_id]
+    await show(cb.message, f"Удалить клиента «{esc(s['client']['name'])}»? Это нельзя отменить.\n\n"
+               f"• Обращения удалятся: {len(s['appeals'])}.\n"
+               f"• Продажи останутся ({len(s['sales'])}), покупатель станет неизвестным.\n"
+               "• Деньги не изменятся.",
+               kb([[btn("🗑 Да, удалить", f"k:delok:{client_id}"), btn("Отмена", f"k:card:{client_id}")]]), True)
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("hist", r":\d+:\d+"))
+async def cb_client_history(cb: CallbackQuery, state: FSMContext):
+    client_id, page = map(int, cb.data.split(":")[2:])
+    if not await client_exists(cb, client_id):
+        return
+    await state.clear()
+    s = client_stats()[client_id]
+    part, nav = page_rows(client_events(s), page, f"k:hist:{client_id}")
+    rows = [[btn(cut(f"{day_text(at)} {text}", 100), data)] for at, text, data in part] + nav
+    rows.append([btn("⬅️ К клиенту", f"k:card:{client_id}")])
+    await show(cb.message, f"🕓 <b>История</b> · {esc(s['client']['name'])}\n\n"
+               "<i>Нажми на строку, чтобы открыть продажу или обращение.</i>", kb(rows), True)
+    await cb.answer()
+
+
+# --- обращения ---
+@dp.callback_query(client_cb("ask", r":\d+"))
+async def cb_appeal_new(cb: CallbackQuery, state: FSMContext):
+    client_id = int(cb.data.split(":")[2])
+    if not await client_exists(cb, client_id):
+        return
+    rows = chunk([btn(r, f"k:why:{client_id}:{i}") for i, r in enumerate(APPEAL_REASONS)], 2)
+    rows.append([btn("❌ Отмена", f"k:card:{client_id}")])
+    await client_ask(cb.message, state, "reason",
+                     f"💬 <b>{esc(get_client(client_id)['name'])}</b>\n\nС чем обратился?\n"
+                     "<i>Нет в списке? Напиши причину своими словами.</i>", rows, True, client_id=client_id)
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("why", r":\d+:\d"))
+async def cb_appeal_reason(cb: CallbackQuery, state: FSMContext):
+    client_id, index = map(int, cb.data.split(":")[2:])
+    data = await state.get_data()
+    # Обращение создаётся здесь, поэтому второе нажатие той же кнопки не должно создать ещё одно
+    if data.get("step") != "reason" or data.get("client_id") != client_id or index >= len(APPEAL_REASONS):
+        await cb.answer("Кнопка устарела. Открой клиента и нажми «➕ Обращение»", show_alert=True)
+        return
+    if await client_exists(cb, client_id):
+        await ask_appeal_note(cb.message, state, add_appeal(client_id, APPEAL_REASONS[index]), edit=True)
+        await cb.answer()
+
+
+@dp.callback_query(client_cb("(?:app|amoney|adel|adelok)", r":\d+"))
+async def cb_appeal(cb: CallbackQuery, state: FSMContext):
+    _, action, appeal_id = cb.data.split(":")
+    appeal = get_appeal(int(appeal_id))
+    if appeal is None:
+        await cb.answer(GONE, show_alert=True)
+        return
+    if action == "amoney":
+        await ask_appeal_money(cb.message, state, appeal["id"], edit=True)
+        await cb.answer()
+        return
+    await state.clear()
+    back = btn("⬅️ К клиенту", f"k:card:{appeal['client_id']}")
+    if action == "adelok":
+        delete_appeal(appeal)
+        await show_client(cb.message, appeal["client_id"], edit=True)
+        await cb.answer("Обращение удалено")
+    elif action == "adel":
+        paid = ""
+        if appeal["paid"]:
+            paid = ("\nДоход за работу тоже удалится." if appeal["money_id"] in {m["id"] for m in removable_moves()}
+                    else "\nДоход за работу останется: он уже вошёл в капитал прошлого месяца.")
+        await show(cb.message, f"Удалить обращение?\n{appeal_head(appeal)}{paid}",
+                   kb([[btn("🗑 Да, удалить", f"k:adelok:{appeal['id']}"), btn("Отмена", f"k:app:{appeal['id']}")]]), True)
+        await cb.answer()
+    else:
+        lines = [appeal_head(appeal), day_text(appeal["created_at"])]
+        lines += [""] + ([esc(appeal["note"])] if appeal["note"] else ["<i>Без заметки</i>"])
+        rows = []
+        if appeal["paid"]:
+            lines.append(f"\n🔧 За работу: <b>{money_text(appeal['paid'])}</b>")
+        elif money_started():
+            rows.append([btn("🔧 Записать деньги за работу", f"k:amoney:{appeal['id']}")])
+        await show(cb.message, "\n".join(lines),
+                   kb(rows + [[btn("🗑 Удалить обращение", f"k:adel:{appeal['id']}")], [back]]), True)
+        await cb.answer()
+
+
+# --- покупатель у продажи ---
+@dp.callback_query(client_cb("who", SALE_ARG))
+@dp.callback_query(client_cb("pick", SALE_ARG + r":\d+"))
+async def cb_pick_buyer(cb: CallbackQuery, state: FSMContext):
+    bits = cb.data.split(":")
+    key, page = ":".join(bits[2:4]), int(bits[4]) if len(bits) > 4 else 0
+    if not await sale_exists(cb, key):
+        return
+    await state.clear()
+    sale = get_sale(key)
+    stats = sorted(client_stats().values(), key=lambda s: (s["last"], s["client"]["id"]), reverse=True)
+    part, nav = page_rows(stats, page, f"k:pick:{key}")
+    rows = [[client_button(s, f"k:buyer:{key}:{s['client']['id']}")] for s in part] + nav
+    rows += [[btn("➕ Новый клиент", f"k:newfor:{key}")], [btn("🚶 Неизвестный", f"k:buyer:{key}:0")]]
+    await show(cb.message, f"💵 <b>{esc(sale['title'])}</b> за {money_text(sale['price'])}\n\nКто купил?", kb(rows), True)
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("buyer", SALE_ARG + r":\d+"))
+async def cb_set_buyer(cb: CallbackQuery, state: FSMContext):
+    _, _, kind, item_id, client_id = cb.data.split(":")
+    key, client_id = f"{kind}:{item_id}", int(client_id)
+    if not await sale_exists(cb, key) or (client_id and not await client_exists(cb, client_id)):
+        return
+    await state.clear()
+    set_buyer(key, client_id or None)
+    if client_id:
+        await show_client(cb.message, client_id, edit=True)
+        await cb.answer("Продажа привязана")
+        return
+    sale = get_sale(key)
+    await show(cb.message, f"💵 <b>{esc(sale['title'])}</b> за {money_text(sale['price'])}\n🚶 Покупатель неизвестен.\n\n"
+               "<i>Указать его можно в любой момент в карточке продажи.</i>",
+               kb([[btn("💵 Открыть продажу", ("view:" if kind == "p" else "bld:") + item_id)],
+                   [btn("🏠 Главное меню", "home")]]), True)
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("sales", r":\d+:\d+"))
+async def cb_client_sales(cb: CallbackQuery, state: FSMContext):
+    client_id, page = map(int, cb.data.split(":")[2:])
+    if not await client_exists(cb, client_id):
+        return
+    await state.clear()
+    sales = [s for s in list_sales() if s["client_id"] is None]
+    part, nav = page_rows(sales, page, f"k:sales:{client_id}")
+    rows = [[btn(cut(f"{day_text(s['at'])} {s['title']} → {money_text(s['price'])}", 100),
+                 f"k:buyer:{s['key']}:{client_id}")] for s in part] + nav
+    rows.append([btn("⬅️ К клиенту", f"k:card:{client_id}")])
+    text = "Выбери продажу. Здесь только те, где покупатель неизвестен." if sales else \
+        "Продаж без покупателя нет."
+    await show(cb.message, f"🔗 <b>{esc(get_client(client_id)['name'])}</b>\n\n{text}", kb(rows), True)
+    await cb.answer()
+
+
+# --- откуда приходят ---
+async def show_sources(message):
+    groups = defaultdict(lambda: {"count": 0, "bought": 0.0, "earned": 0.0})
+    for s in client_stats().values():
+        g = groups[s["client"]["source"] or "Не указано"]
+        g["count"] += 1
+        g["bought"] += s["bought"]
+        g["earned"] += s["earned"]
+    lines = ["📊 <b>Откуда приходят</b>"]
+    for name, g in sorted(groups.items(), key=lambda x: (-x[1]["earned"], -x[1]["count"])):
+        lines += ["", f"<b>{esc(name)}</b>: {plural(g['count'], 'клиент', 'клиента', 'клиентов')}",
+                  f"Купили на {money_text(g['bought'])} · заработал {profit_text(g['earned']) or '0'}"]
+    own = custom_sources()
+    if own:
+        lines += ["", "<i>Кнопкой 🗑 можно убрать свой вариант из списка. У клиентов он останется.</i>"]
+    rows = [[btn(f"🗑 {x}", f"k:srcdel:{text_key(x)}")] for x in own] + [[btn("⬅️ К клиентам", "k:list:0")]]
+    await show(message, "\n".join(lines), kb(rows), True)
+
+
+@dp.callback_query(client_cb("stat"))
+@dp.callback_query(client_cb("srcdel", r":\w+"))
+async def cb_sources(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    if cb.data != "k:stat":
+        key = cb.data.split(":")[2]
+        set_setting("client_sources", json.dumps([x for x in custom_sources() if text_key(x) != key], ensure_ascii=False))
+    await show_sources(cb.message)
+    await cb.answer()
+
+
+# --- ответы текстом ---
+@dp.message(ClientForm.waiting, F.text, ~F.text.startswith("/"))
+async def on_client_text(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    step, client_id, text = data["step"], data.get("client_id"), " ".join(message.text.split())
+    limit = {"name": 60, "contact": 100, "source": 40, "reason": 40}.get(step, 500)
+    if not text or len(text) > limit:
+        await message.answer(f"Слишком длинно: можно до {limit} символов. Напиши короче.")
+        return
+    appeal = get_appeal(data["appeal_id"]) if "appeal_id" in data else None
+    gone = appeal is None if step in ("anote", "amoney") else client_id is not None and get_client(client_id) is None
+    if gone:
+        await state.clear()
+        await message.answer(GONE)
+        return
+    money_id = None
+    if step == "amoney":  # сначала проверяем ответ, чтобы при ошибке вопрос остался
+        parsed = parse_money(text)
+        if parsed is None:
+            await message.answer("Не понял сумму 🤔 Напиши число, например 50, или нажми «Нет, бесплатно».")
+            return
+        if parsed[0] > 0:
+            client = get_client(appeal["client_id"])
+            error = record_money("srv", parsed[0], cut(f"{client['name']}, {appeal['reason']}", 80))
+            if error:
+                await message.answer(error)
+                return
+            money_id = list_money()[0]["id"]
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
+    if step == "name" and client_id is None:
+        same = any(c["name"].lower() == text.lower() for c in all_clients())
+        client_id = add_client(text)
+        if data.get("sale") and get_sale(data["sale"]):
+            set_buyer(data["sale"], client_id)
+        if same:
+            await message.answer("Клиент с таким именем уже есть. Добавил ещё одного: если это тот же человек, "
+                                 "удали лишнего в «✏️ Изменить».")
+        await ask_contacts(message, state, client_id, 1, edit=False)
+    elif step == "contact":
+        contacts, new = get_client(client_id)["contacts"], [data.get("kind") or guess_contact(text), text]
+        if new not in contacts:
+            update_client(client_id, "contacts", contacts + [new])
+        await ask_contacts(message, state, client_id, data["new"], edit=False)
+    elif step == "reason":
+        await ask_appeal_note(message, state, add_appeal(client_id, text), edit=False)
+    elif step == "anote":
+        update_appeal(appeal["id"], "note", text)
+        await ask_appeal_money(message, state, appeal["id"], edit=False)
+    else:
+        if step == "amoney":
+            client_id = appeal["client_id"]
+            if money_id:
+                update_appeal(appeal["id"], "money_id", money_id)
+        elif step == "source":
+            known = next((x for x in CLIENT_SOURCES + custom_sources() if x.lower() == text.lower()), None)
+            if known is None:
+                set_setting("client_sources", json.dumps(custom_sources() + [text], ensure_ascii=False))
+            update_client(client_id, "source", known or text)
+        else:
+            update_client(client_id, step, "" if step == "note" and text == "-" else text)
+        await state.clear()
+        await show_client(message, client_id, edit=False)
+
+
 # --- поиск комплектующих (с 0.95) ------------------------------------------------------------------
 # Как ещё называют категорию: «видеокарта 8 гб», «озу ddr4»
 SEARCH_WORDS = {
@@ -5308,6 +6103,10 @@ def search_parts(query):
     return out
 
 
+def search_all(query):
+    return {"clients": search_clients(query), **search_parts(query)}
+
+
 def found_count(found):
     return sum(map(len, found.values()))
 
@@ -5322,10 +6121,13 @@ async def show_found(message, query, found, edit):
     query = " ".join(query.split())
     query = query if len(query) <= 60 else query[:59] + "…"
     if not found_count(found):
-        await show(message, f"🔍 <b>{esc(query)}</b>\n\nНичего не нашёл ни на складе, ни в сборках, ни в проданном.",
+        await show(message, f"🔍 <b>{esc(query)}</b>\n\nНичего не нашёл ни на складе, ни в сборках, ни в проданном, ни среди клиентов.",
                    kb([[btn("🧩 Комплектующие", "parts"), btn("🏠 Главное меню", "home")]]), edit)
         return
     lines, rows = [f"🔍 <b>{esc(query)}</b>", ""], []
+    if found["clients"]:
+        lines.append(f"👥 Клиенты: {len(found['clients'])}")
+        rows += [[btn(f"👤 {c['name']}", f"f:cl:{c['id']}")] for c in found["clients"][:SEARCH_LIMIT]]
     if found["stock"]:
         lines.append(f"📦 На складе: <b>{sum(part_count(p) for g in found['stock'] for p in g)} шт.</b>")
         for group in found["stock"][:SEARCH_LIMIT]:
@@ -5334,7 +6136,7 @@ async def show_found(message, query, found, edit):
                 rows.append([btn(folder_label(group), f"f:fold:{first['id']}")])
             else:
                 rows.append([icon_btn(first["cat"], part_label(first, with_price=True), f"f:view:{first['id']}")])
-    else:
+    elif found["open"] or found["sold"]:
         lines.append("📦 На складе: нет")
     if found["open"]:
         lines.append(f"🛠 В сборках: {len(found['open'])}")
@@ -5355,10 +6157,10 @@ async def show_found(message, query, found, edit):
     await show(message, "\n".join(lines), kb(rows), edit)
 
 
-@dp.callback_query(F.data.regexp(r"^f:(view|fold|bld):\d+$"))
+@dp.callback_query(F.data.regexp(r"^f:(view|fold|bld|cl):\d+$"))
 async def cb_found(cb: CallbackQuery):
     _, target, item_id = cb.data.split(":")
-    screen = {"view": show_card, "bld": show_build, "fold": show_folder}[target]
+    screen = {"view": show_card, "bld": show_build, "fold": show_folder, "cl": show_client}[target]
     await screen(cb.message, int(item_id), edit=False)
     await cb.answer()
 
@@ -5368,7 +6170,12 @@ async def cb_found(cb: CallbackQuery):
 # Есть сумма («456», «456 бензин», «такси 20») -> бот спрашивает, что это. Суммы нет -> сразу поиск.
 @dp.message(StateFilter(None), F.text, ~F.text.startswith("/"))
 async def on_free_text(message: Message, state: FSMContext):
-    parsed, found = parse_money(message.text) or parse_note_money(message.text), search_parts(message.text)
+    parsed, found = parse_money(message.text) or parse_note_money(message.text), search_all(message.text)
+    if len(re.sub(r"\D", "", message.text)) >= 9 and re.fullmatch(r"\+?[\d\s()\-]+", message.text.strip()):
+        parsed = None  # столько цифр — это номер телефона, а не деньги
+        if not found_count(found):
+            await show_found(message, message.text, found, edit=False)
+            return
     if parsed is None or parsed[0] <= 0:
         if re.fullmatch(r"[\d.,\s]+", message.text):
             await message.answer("Не понял сумму 🤔 Чтобы записать деньги, напиши число, "
@@ -5381,15 +6188,15 @@ async def on_free_text(message: Message, state: FSMContext):
         if count:
             await show_found(message, message.text, found, edit=False)
             return
-        await message.answer("Среди комплектующих такого нет. А чтобы записывать расходы и вложения, "
+        await message.answer("В базе такого нет. А чтобы записывать расходы и вложения, "
                              "сначала введи, сколько денег на руках сейчас.",
                              reply_markup=kb([[btn("▶️ Ввести деньги на руках", "capm:start")]]))
         return
     amount, note = parsed
-    rows = [[btn("🧾 Расход бизнеса", "qm:biz")],
+    rows = [[btn("🧾 Расход бизнеса", "qm:biz"), btn("🔧 Доход за работу", "qm:srv")],
             [btn("➖ Личная трата", "qm:out"), btn("➕ Вложение", "qm:in")]]
     if count:
-        rows.append([btn(f"🔍 Найти деталь ({count})", "qm:find")])
+        rows.append([btn(f"🔍 Найти в базе ({count})", "qm:find")])
     rows.append([btn("❌ Отмена", "qm:no")])
     sent = await message.answer(
         f"💵 <b>{money_text(amount)}</b>" + (f" · {esc(note)}" if note else "") + "\n\nЧто это?",
@@ -5409,13 +6216,13 @@ async def cb_quick_money(cb: CallbackQuery, state: FSMContext):
         await show(cb.message, "Отменено, ничего не записано.", kb([[btn("🏠 Главное меню", "home")]]), True)
         await cb.answer()
         return
-    if parsed is None or kind not in ("in", "out", "biz", "find"):
+    if parsed is None or kind not in ("in", "out", "biz", "srv", "find"):
         await cb.answer("Вопрос устарел. Напиши ещё раз.", show_alert=True)
         return
     amount, note, text = parsed
     if kind == "find":
         await state.update_data(quick=quick)
-        await show_found(cb.message, text, search_parts(text), edit=True)
+        await show_found(cb.message, text, search_all(text), edit=True)
         await cb.answer()
         return
     error = record_money(kind, amount, note)
