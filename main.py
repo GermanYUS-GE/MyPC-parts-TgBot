@@ -1,6 +1,6 @@
 """Telegram-бот: склад компьютерных комплектующих.
 
-Версия 0.8.5. Список изменений по версиям: CHANGELOG.md
+Список изменений по версиям: CHANGELOG.md
 
 Запуск:
     1. Один раз впиши BOT_TOKEN и OWNER_ID в файл .env рядом с main.py.
@@ -76,8 +76,10 @@ DB_PATH = DATA_DIR / "warehouse.db"
 
 # Автобэкап: раз в день в это время (по TZ_HOURS) бот тихо обновляет закреплённый файл базы
 BACKUP_HOUR = 23
+# Напоминания о клиентах (с 0.97) приходят в этот час нужного дня
+REMIND_HOUR = 11
 
-VERSION = "0.96"
+VERSION = "0.97"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -428,7 +430,7 @@ def db():
     return conn
 
 
-PART_COLS = "id, category, data, build_id, sold_price, sold_at, added_at, lot_id, client_id"
+PART_COLS = "id, category, data, build_id, sold_price, sold_at, added_at, lot_id, client_id, warranty"
 
 
 def init_db():
@@ -537,6 +539,49 @@ def init_db():
         for table in ("parts", "builds"):
             if "client_id" not in [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN client_id INTEGER")
+            # warranty: последний день гарантии у проданного "YYYY-MM-DD" (с 0.97)
+            if "warranty" not in [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN warranty TEXT")
+        # Долги, их возвраты, отменённые продажи и напоминания (с 0.97), подробнее в разделе «ДОЛГИ»
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS debts ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "client_id INTEGER, "
+            "kind TEXT NOT NULL, "
+            "amount REAL NOT NULL, "
+            "note TEXT NOT NULL DEFAULT '', "
+            "sale_key TEXT, "
+            "created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS debt_pays ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "debt_id INTEGER NOT NULL, "
+            "amount REAL NOT NULL, "
+            "lost INTEGER NOT NULL DEFAULT 0, "
+            "created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS cancels ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "client_id INTEGER, "
+            "title TEXT NOT NULL, "
+            "price REAL NOT NULL, "
+            "sold_at TEXT, "
+            "debt REAL NOT NULL DEFAULT 0, "
+            "warranty TEXT, "
+            "created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS reminders ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "client_id INTEGER NOT NULL, "
+            "chat_id INTEGER NOT NULL, "
+            "day TEXT NOT NULL, "
+            "text TEXT NOT NULL, "
+            "status TEXT NOT NULL DEFAULT 'wait', "
+            "created_at TEXT NOT NULL)"
+        )
         # С 0.7 статусов «готова/черновик» нет: все непроданные сборки просто «open»
         conn.execute("UPDATE builds SET status = 'open' WHERE status != 'sold'")
 
@@ -560,7 +605,7 @@ def _row_to_part(row):
     return {"id": row["id"], "cat": row["category"], "data": json.loads(row["data"]),
             "build_id": row["build_id"], "sold_price": row["sold_price"], "sold_at": row["sold_at"],
             "added_at": row["added_at"], "lot_id": row["lot_id"],
-            "client_id": row["client_id"]}
+            "client_id": row["client_id"], "warranty": row["warranty"]}
 
 
 def get_part(part_id):
@@ -610,7 +655,7 @@ def create_build():
         return build_id
 
 
-BUILD_COLS = "id, name, status, sold_price, sold_at, cost, client_id"
+BUILD_COLS = "id, name, status, sold_price, sold_at, cost, client_id, warranty"
 
 
 def get_build(build_id):
@@ -675,7 +720,8 @@ def sell_part(part_id, price):
 
 def unsell_part(part_id):
     with closing(db()) as conn, conn:
-        conn.execute("UPDATE parts SET sold_price = NULL, sold_at = NULL, client_id = NULL WHERE id = ?", (part_id,))
+        conn.execute("UPDATE parts SET sold_price = NULL, sold_at = NULL, client_id = NULL, warranty = NULL WHERE id = ?",
+                     (part_id,))
 
 
 def sell_build(build_id, price, cost):
@@ -692,8 +738,8 @@ def sell_build(build_id, price, cost):
 def unsell_build(build_id):
     with closing(db()) as conn, conn:
         conn.execute(
-            "UPDATE builds SET status = 'open', sold_price = NULL, sold_at = NULL, cost = NULL, client_id = NULL "
-            "WHERE id = ?", (build_id,)
+            "UPDATE builds SET status = 'open', sold_price = NULL, sold_at = NULL, cost = NULL, client_id = NULL, "
+            "warranty = NULL WHERE id = ?", (build_id,)
         )
 
 
@@ -1025,14 +1071,15 @@ def money_started():
 
 
 def capital():
-    """Капитал сейчас: деньги + склад + сборки. None, если стартовая сумма ещё не введена."""
+    """Капитал сейчас: деньги + долги бизнесу + склад + сборки. None, если стартовая сумма ещё не введена."""
     if not money_started():
         return None
     a = assets()
     with closing(db()) as conn:
         moves = conn.execute("SELECT COALESCE(SUM(delta), 0) FROM money").fetchone()[0]
-    a["cash"] = round(moves + trade_balance(a), 2)
-    a["total"] = round(a["cash"] + a["stock"] + a["builds"], 2)
+    a["owed"], a["own"] = owed()  # пока долг не вернули, этих денег на руках нет, но они часть капитала
+    a["cash"] = round(moves + trade_balance(a) - a["owed"], 2)
+    a["total"] = round(a["cash"] + a["owed"] + a["stock"] + a["builds"], 2)
     return a
 
 
@@ -1048,7 +1095,7 @@ def start_money(cash):
     """Стартовая сумма: всё купленное и проданное до этого момента в ней уже учтено."""
     if money_started():
         return False
-    add_money("start", cash, delta=cash - trade_balance())
+    add_money("start", cash, delta=cash - trade_balance() + owed()[0])
     ensure_snapshot()
     return True
 
@@ -1602,6 +1649,8 @@ def home_text():
     else:
         cash = (f"💰 Капитал: <b>{money_text(cap['total'])}</b> · /capital\n"
                 f"💵 Наличка: <b>{money_text(cap['cash'])}</b>")
+        if cap["owed"]:
+            cash += f"\n💳 Мне должны: <b>{money_text(cap['owed'])}</b>"
         goods = cap["stock"] + cap["builds"]
     return (f"🖥 <b>Склад комплектующих</b>  <i>v{VERSION}</i>\n\n{cash}\n"
             f"📦 В деталях и сборках: <b>{money_text(goods)}</b>\n\n"
@@ -1694,8 +1743,9 @@ async def show_card(message, part_id, edit):
             + speed_lines(cost, part["sold_price"], part_days(part)))
         if part_price(part) is None:
             text += "\n<i>Цена закупки не была указана, считается 0</i>"
-        text += "\n" + buyer_line(part["client_id"])
-        markup = kb(buyer_rows(f"p:{part_id}", part["client_id"]) + [
+        sale = get_sale(f"p:{part_id}")
+        text += "\n" + "\n".join([buyer_line(part["client_id"])] + sale_extra_lines(sale))
+        markup = kb(buyer_rows(f"p:{part_id}", part["client_id"]) + sale_extra_rows(sale) + [
             [btn("↩️ Отменить продажу", f"unsell:{part_id}")],
             [btn("🗑 Удалить из истории", f"hdel:{part_id}")],
             [btn("⬅️ К истории", "hp")],
@@ -1947,7 +1997,8 @@ async def show_build(message, build_id, edit):
     if sold:
         lines += sale_lines(total, build["sold_price"] or 0, build["sold_at"])
         lines += speed_lines(total, build["sold_price"] or 0, build_days(build, parts), average=True)
-        lines.append(buyer_line(build["client_id"]))
+        sale = get_sale(f"b:{build_id}")
+        lines += [buyer_line(build["client_id"])] + sale_extra_lines(sale)
     else:
         lines.append(f"💰 <b>Себестоимость: {money_text(total)}</b>")
         if price_hint(total):
@@ -1963,7 +2014,7 @@ async def show_build(message, build_id, edit):
         cat = CATEGORIES[p["cat"]]
         rows.append([icon_btn(p["cat"], title_in_build(p), f"view:{p['id']}")])
     if sold:
-        rows += buyer_rows(f"b:{build_id}", build["client_id"])
+        rows += buyer_rows(f"b:{build_id}", build["client_id"]) + sale_extra_rows(sale)
         rows.append([btn("↩️ Отменить продажу", f"bunsell:{build_id}")])
         rows.append([btn("🗑 Удалить из истории", f"bhdel:{build_id}")])
         rows.append([btn("⬅️ К истории сборок", "hb")])
@@ -2117,6 +2168,7 @@ def history_menu():
         [btn("🛠 История сборок", "hb")],
         [btn("🛒 Покупки целиком", "lots")],
         [btn("📊 Статистика", "st")],
+    ] + ([[btn("↩️ Отменённые продажи", "hc:0")]] if list_cancels() else []) + [
         [btn("⬅️ Назад", "home")],
     ])
 
@@ -3115,6 +3167,10 @@ async def cb_sale_confirm(cb: CallbackQuery, state: FSMContext):
     await finish_sale(cb.message, data, data["pending"], edit=True)
 
 
+def refund_note(paid):
+    return f".\n\nДолг убран. Клиент уже заплатил {money_text(paid)}: верни ему эти деньги." if paid else ""
+
+
 @dp.callback_query(F.data.startswith("unsell:"))
 async def cb_unsell_part(cb: CallbackQuery):
     part_id = int(cb.data.split(":")[1])
@@ -3122,9 +3178,10 @@ async def cb_unsell_part(cb: CallbackQuery):
     if part is None or part["sold_price"] is None:
         await cb.answer("Деталь не в истории", show_alert=True)
         return
+    paid = cancel_sale(f"p:{part_id}")
     unsell_part(part_id)
     part_id = release_part(part_id)  # вернулась на склад: сливается с такими же
-    await cb.answer("Продажа отменена, деталь вернулась в склад")
+    await cb.answer("Продажа отменена, деталь вернулась в склад" + refund_note(paid), show_alert=bool(paid))
     await show_card(cb.message, part_id, edit=True)
 
 
@@ -3233,8 +3290,9 @@ async def cb_unsell_build(cb: CallbackQuery):
     if build is None or build["status"] != "sold":
         await cb.answer("Сборка не в истории", show_alert=True)
         return
+    paid = cancel_sale(f"b:{build_id}")
     unsell_build(build_id)
-    await cb.answer("Продажа отменена, сборка снова в разделе сборок")
+    await cb.answer("Продажа отменена, сборка снова в разделе сборок" + refund_note(paid), show_alert=bool(paid))
     await show_build(cb.message, build_id, edit=True)
 
 
@@ -3271,7 +3329,8 @@ async def cb_history_delete(cb: CallbackQuery):
     await show(
         cb.message,
         f"Стереть «{name}» из истории?\nДеталь исчезнет совсем, и из итогов тоже. Это нельзя отменить."
-        "\n<i>Деньги на руках не изменятся. Если продажи не было, сначала отмени её.</i>",
+        "\n<i>Деньги на руках не изменятся. Если продажи не было, сначала отмени её.</i>"
+        + erase_note(f"p:{part_id}"),
         kb([[btn("🗑 Да, стереть", f"hdelok:{part_id}"), btn("Отмена", f"view:{part_id}")]]),
         True,
     )
@@ -3285,6 +3344,7 @@ async def cb_history_delete_ok(cb: CallbackQuery):
     if part is None or part["sold_price"] is None:
         await cb.answer("Не найдено", show_alert=True)
         return
+    detach_sale_debt(f"p:{part_id}")
     delete_keeping_cash(lambda: delete_part(part_id), "hist", "")
     await cb.answer("Стёрто")
     await show_history_parts(cb.message, edit=True)
@@ -3303,7 +3363,8 @@ async def cb_history_build_delete(cb: CallbackQuery):
         f"Стереть «{esc(build['name'])}» из истории?\n"
         f"Сборка и все её детали ({count} шт.) исчезнут совсем, и из итогов тоже. "
         "Это нельзя отменить."
-        "\n<i>Деньги на руках не изменятся. Если продажи не было, сначала отмени её.</i>",
+        "\n<i>Деньги на руках не изменятся. Если продажи не было, сначала отмени её.</i>"
+        + erase_note(f"b:{build_id}"),
         kb([[btn("🗑 Да, стереть", f"bhdelok:{build_id}"), btn("Отмена", f"bld:{build_id}")]]),
         True,
     )
@@ -3317,6 +3378,7 @@ async def cb_history_build_delete_ok(cb: CallbackQuery):
     if build is None or build["status"] != "sold":
         await cb.answer("Не найдено", show_alert=True)
         return
+    detach_sale_debt(f"b:{build_id}")
     delete_keeping_cash(lambda: delete_sold_build(build_id), "hist", "")
     await cb.answer("Стёрто")
     await show_history_builds(cb.message, edit=True)
@@ -4786,7 +4848,10 @@ async def show_capital(message, edit):
         rows = [[btn("▶️ Ввести деньги на руках", "capm:start")]]
     else:
         lines = [f"💰 <b>Капитал: {money_text(cap['total'])}</b>", "",
-                 f"💵 Деньги на руках: <b>{money_text(cap['cash'])}</b>", stock, builds]
+                 f"💵 Деньги на руках: <b>{money_text(cap['cash'])}</b>"]
+        if cap["owed"]:
+            lines.append(f"💳 Мне должны: <b>{money_text(cap['owed'])}</b>")
+        lines += [stock, builds]
         if cap["cash"] < 0:
             lines.append("⚠️ Денег меньше нуля: пересчитай и нажми «✏️ Поправить сумму» "
                          "или запиши вложение.")
@@ -4805,6 +4870,11 @@ async def show_capital(message, edit):
             [btn("✏️ Поправить сумму", "capm:fix")],
             [btn("📒 Движения денег", "capl"), btn("📆 По месяцам", "caph")],
         ]
+    business, own = owed()
+    if own:
+        lines += ["", f"🤝 Лично мне должны: {money_text(own)} <i>(не в капитале)</i>"]
+    if business or own:
+        rows.append([btn("💳 Кто должен", "dt:list")])
     if a["no_price"]:
         lines.append(f"<i>Записей без цены закупки: {a['no_price']}, считаются за 0</i>")
     rows.append([btn(f"🐌 Залежалось (от {stale_days()} дн.)", "stale")])
@@ -5318,8 +5388,16 @@ def update_client(client_id, key, value):
 
 
 def delete_client(client_id):
-    """Продажи и деньги остаются, покупатель становится неизвестным."""
+    """Продажи и деньги остаются, покупатель становится неизвестным. Невозвращённый долг списывается."""
+    for debt in list_debts("d.client_id = ?", client_id):
+        write_off_debt(debt)
+        if not debt["sale_key"]:
+            delete_debt(debt["id"])
     with closing(db()) as conn, conn:
+        # Долг у продажи остаётся с ней: он нужен, если её потом отменят
+        conn.execute("UPDATE debts SET client_id = NULL WHERE client_id = ?", (client_id,))
+        conn.execute("UPDATE cancels SET client_id = NULL WHERE client_id = ?", (client_id,))
+        conn.execute("DELETE FROM reminders WHERE client_id = ?", (client_id,))
         conn.execute("UPDATE parts SET client_id = NULL WHERE client_id = ?", (client_id,))
         conn.execute("UPDATE builds SET client_id = NULL WHERE client_id = ?", (client_id,))
         conn.execute("DELETE FROM appeals WHERE client_id = ?", (client_id,))
@@ -5342,11 +5420,13 @@ def get_sale(key):
         p = get_part(int(item_id))
         if p is None or p["sold_price"] is None:
             return None
-        return {"key": key, "title": title_in_build(p), "price": p["sold_price"], "client_id": p["client_id"]}
+        return {"key": key, "title": title_in_build(p), "price": p["sold_price"], "client_id": p["client_id"],
+                "at": p["sold_at"], "warranty": p["warranty"]}
     b = get_build(int(item_id))
     if b is None or b["status"] != "sold":
         return None
-    return {"key": key, "title": b["name"], "price": b["sold_price"] or 0, "client_id": b["client_id"]}
+    return {"key": key, "title": b["name"], "price": b["sold_price"] or 0, "client_id": b["client_id"],
+            "at": b["sold_at"], "warranty": b["warranty"]}
 
 
 def set_buyer(key, client_id):
@@ -5354,6 +5434,7 @@ def set_buyer(key, client_id):
     with closing(db()) as conn, conn:
         conn.execute(f"UPDATE {'parts' if kind == 'p' else 'builds'} SET client_id = ? WHERE id = ?",
                      (client_id, int(item_id)))
+        conn.execute("UPDATE debts SET client_id = ? WHERE sale_key = ?", (client_id, key))  # долг идёт за покупателем
 
 
 APPEAL_SQL = ("SELECT a.id, a.client_id, a.reason, a.note, a.created_at, a.money_id, m.amount AS paid "
@@ -5395,19 +5476,26 @@ def delete_appeal(appeal):
 
 def client_stats():
     """{id клиента: покупки, обращения и итоги}. Есть у каждого клиента."""
-    out = {c["id"]: {"client": c, "sales": [], "appeals": []} for c in all_clients()}
+    out = {c["id"]: {"client": c, "sales": [], "appeals": [], "debts": [], "cancels": []} for c in all_clients()}
     for sale in list_sales():
         if sale["client_id"] in out:
             out[sale["client_id"]]["sales"].append(sale)
     for appeal in list_appeals():
         if appeal["client_id"] in out:
             out[appeal["client_id"]]["appeals"].append(appeal)
+    for name, items in (("debts", list_debts()), ("cancels", list_cancels())):
+        for item in items:
+            if item["client_id"] in out:
+                out[item["client_id"]][name].append(item)
     for s in out.values():
+        s["owed"] = round(sum(d["left"] for d in s["debts"] if d["kind"] != "own"), 2)
+        s["own"] = round(sum(d["left"] for d in s["debts"] if d["kind"] == "own"), 2)
         s["bought"] = round(sum(x["price"] for x in s["sales"]), 2)
         s["paid"] = round(sum(a["paid"] or 0 for a in s["appeals"]), 2)
-        s["earned"] = round(sum(x["price"] - x["cost"] for x in s["sales"]) + s["paid"], 2)
+        s["earned"] = round(sum(x["price"] - x["cost"] for x in s["sales"]) + s["paid"]
+                            - sum(d["lost"] for d in s["debts"] if d["kind"] == "sale"), 2)
         s["days"] = len({str(x["at"])[:10] for x in s["sales"]})  # две покупки в один день — один визит
-        s["last"] = max([str(x["at"]) for x in s["sales"]] + [a["created_at"] for a in s["appeals"]]
+        s["last"] = max([str(x["at"]) for x in s["sales"]] + [a["created_at"] for a in s["appeals"] + s["debts"] + s["cancels"]]
                         + [s["client"]["created_at"]])
     return out
 
@@ -5471,6 +5559,8 @@ def client_button(s, data):
     label = s["client"]["name"]
     if s["sales"]:
         label += " · " + plural(len(s["sales"]), "покупка", "покупки", "покупок")
+    if s["owed"] + s["own"] > 0:
+        label += f" · 💳 {money_text(s['owed'] + s['own'])}"
     return btn(f"👤 {label} · {day_text(s['last'])}", data)
 
 
@@ -5496,7 +5586,11 @@ async def show_clients(message, edit, page=0):
     else:
         lines += ["", "Пока никого нет. Добавь первого клиента или укажи покупателя при продаже."]
     part, nav = page_rows(stats, page, "k:list")
-    rows = [[btn("➕ Новый клиент", "k:new")]] + [[client_button(s, f"k:card:{s['client']['id']}")] for s in part] + nav
+    rows = [[btn("➕ Новый клиент", "k:new")]]
+    extra = [btn("💳 Кто должен", "dt:list")] if any(s["owed"] or s["own"] for s in stats) else []
+    if list_reminders():
+        extra.append(btn(f"⏰ Напоминания ({len(list_reminders())})", "rm:list:0"))
+    rows += ([extra] if extra else []) + [[client_button(s, f"k:card:{s['client']['id']}")] for s in part] + nav
     if stats:
         rows.append([btn("📊 Откуда приходят", "k:stat")])
     rows.append([btn("⬅️ Назад", "home")])
@@ -5510,6 +5604,16 @@ def client_events(s):
     for a in s["appeals"]:
         text = a["reason"] + (f": {a['note']}" if a["note"] else "")
         out.append((a["created_at"], text + (f" (+{money_text(a['paid'])})" if a["paid"] else ""), f"k:app:{a['id']}"))
+    for d in s["debts"]:
+        note = f": {d['note']}" if d["note"] else ""
+        own = "личный долг" if d["kind"] == "own" else "долг"
+        out.append((d["created_at"], f"💳 Записан {own} {money_text(d['amount'])}{note}", f"dt:card:{d['id']}"))
+    with closing(db()) as conn:
+        pays = [dict(r) for r in conn.execute("SELECT p.* FROM debt_pays p JOIN debts d ON d.id = p.debt_id "
+                                              "WHERE d.client_id = ? ORDER BY p.id DESC", (s["client"]["id"],))]
+    out += [(p["created_at"], f"💥 Долг списан: {money_text(p['amount'])}" if p["lost"] else
+             f"✅ Вернули долг: {money_text(p['amount'])}", f"dt:card:{p['debt_id']}") for p in pays]
+    out += [(c["created_at"], cancel_text(c), "hc:0") for c in s["cancels"]]
     return sorted(out, key=lambda e: e[0], reverse=True)
 
 
@@ -5528,6 +5632,12 @@ async def show_client(message, client_id, edit):
         lines.append(f"📍 Откуда: {esc(c['source'])}")
     if c["note"]:
         lines.append(f"📝 {esc(c['note'])}")
+    if s["owed"]:
+        lines.append(f"💳 Долг бизнесу: <b>{money_text(s['owed'])}</b>")
+    if s["own"]:
+        lines.append(f"🤝 Долг лично тебе: <b>{money_text(s['own'])}</b> <i>(в капитал не входит)</i>")
+    reminders = list_reminders("r.status != 'done' AND r.client_id = ?", client_id)
+    lines += [f"⏰ {day_text(r['day'])}: {esc(cut(r['text'], 80))}" for r in reminders[:3]]
     lines += ["", f"💵 Покупок: {len(s['sales'])}" + (f" · на {money_text(s['bought'])}" if s["sales"] else "")]
     counts = defaultdict(int)
     for a in s["appeals"]:
@@ -5542,7 +5652,17 @@ async def show_client(message, client_id, edit):
     if events:
         lines += ["", "🕓 <b>История</b>"]
         lines += [f"{day_text(at)} {esc(cut(text, 120))}" for at, text, _ in events[:8]]
-    rows = [[btn("➕ Обращение", f"k:ask:{client_id}"), btn("🔗 Привязать продажу", f"k:sales:{client_id}:0")]]
+    rows = []
+    today = now_dt().date().isoformat()
+    for x in s["sales"][:1]:  # только что продал: отсюда можно отметить долг и гарантию
+        if str(x["at"])[:10] == today:
+            rows.append([btn(cut(f"💵 {x['title']} за {money_text(x['price'])}: оплата, гарантия", 60), f"k:sale:{x['key']}")])
+    debt_row = [btn("✅ Долг вернули", f"dt:cl:{client_id}")] if s["owed"] or s["own"] else []
+    rows.append(debt_row + [btn("💳 Записать долг", f"dt:new:{client_id}")])
+    rows.append([btn("⏰ Напомнить", f"rm:new:{client_id}"), btn("➕ Обращение", f"k:ask:{client_id}")])
+    if reminders:
+        rows.append([btn(f"⏰ Напоминания ({len(reminders)})", f"rm:list:{client_id}")])
+    rows.append([btn("🔗 Привязать продажу", f"k:sales:{client_id}:0")])
     if events:
         rows.append([btn(f"🕓 Открыть историю ({len(events)})", f"k:hist:{client_id}:0")])
     rows.append([btn("✏️ Изменить", f"k:edit:{client_id}"), btn("⬅️ К клиентам", "k:list:0")])
@@ -5786,10 +5906,15 @@ async def cb_client_delete(cb: CallbackQuery, state: FSMContext):
         await cb.answer("Клиент удалён")
         return
     s = client_stats()[client_id]
+    waiting = list_reminders("r.status != 'done' AND r.client_id = ?", client_id)
     await show(cb.message, f"Удалить клиента «{esc(s['client']['name'])}»? Это нельзя отменить.\n\n"
                f"• Обращения удалятся: {len(s['appeals'])}.\n"
                f"• Продажи останутся ({len(s['sales'])}), покупатель станет неизвестным.\n"
-               "• Деньги не изменятся.",
+               + (f"• ⚠️ <b>Долг бизнесу {money_text(s['owed'])} не возвращён.</b> Он спишется, капитал уменьшится. "
+                  "Если деньги вернули, сначала отметь это.\n" if s["owed"] else "")
+               + (f"• ⚠️ <b>Личный долг {money_text(s['own'])} не возвращён.</b> Запись о нём пропадёт.\n" if s["own"] else "")
+               + (f"• Напоминания удалятся: {len(waiting)}.\n" if waiting else "")
+               + "• Наличка не изменится.",
                kb([[btn("🗑 Да, удалить", f"k:delok:{client_id}"), btn("Отмена", f"k:card:{client_id}")]]), True)
     await cb.answer()
 
@@ -5898,10 +6023,14 @@ async def cb_set_buyer(cb: CallbackQuery, state: FSMContext):
     key, client_id = f"{kind}:{item_id}", int(client_id)
     if not await sale_exists(cb, key) or (client_id and not await client_exists(cb, client_id)):
         return
+    debt = sale_debt(key)
+    if not client_id and debt and debt["left"] > 0:
+        await cb.answer("У продажи есть долг, его нельзя записать на неизвестного. Сначала закрой долг.", show_alert=True)
+        return
     await state.clear()
     set_buyer(key, client_id or None)
     if client_id:
-        await show_client(cb.message, client_id, edit=True)
+        await show_sale(cb.message, key, edit=True)
         await cb.answer("Продажа привязана")
         return
     sale = get_sale(key)
@@ -6020,6 +6149,643 @@ async def on_client_text(message: Message, state: FSMContext, bot: Bot):
         else:
             update_client(client_id, step, "" if step == "note" and text == "-" else text)
         await state.clear()
+        await show_client(message, client_id, edit=False)
+
+
+# ---------------------------------------------------------------------------
+# ДОЛГИ, ГАРАНТИЯ, НАПОМИНАНИЯ (с 0.97)
+# Долг — строка в debts, возвраты — в debt_pays (lost=1: списан, не вернут). kind долга:
+#   sale — заплатили не всё за продажу (sale_key), biz — дал из денег бизнеса: оба входят в капитал («Мне должны»);
+#   own — личные деньги владельца: виден, но капитал, наличку и рост не меняет.
+# Кнопки: dt: — долги, wr: — гарантия, rm: — напоминания, k:sale: — итог продажи.
+# ---------------------------------------------------------------------------
+DEBT_KINDS = {"sale": "💵 За продажу", "biz": "💼 Деньги бизнеса", "own": "🤝 Личные деньги"}
+WARRANTY_TERMS = {"14d": "14 дней", "1m": "Месяц", "3m": "3 месяца"}
+REMIND_DAYS = [(1, "Завтра"), (3, "3 дня"), (7, "Неделя"), (14, "2 недели"), (30, "Месяц")]
+REMIND_RETRY = {}  # id напоминания -> когда пробовать снова, если Telegram не принял
+
+
+class DeskForm(StatesGroup):
+    waiting = State()  # step: paid/debt/whose/back/warr/rday/rtext
+
+
+DEBT_SQL = ("SELECT d.*, COALESCE((SELECT SUM(amount) FROM debt_pays p WHERE p.debt_id = d.id AND p.lost = 0), 0) AS back, "
+            "COALESCE((SELECT SUM(amount) FROM debt_pays p WHERE p.debt_id = d.id AND p.lost = 1), 0) AS lost FROM debts d ")
+
+
+def list_debts(where="1", *args):
+    with closing(db()) as conn:
+        rows = [dict(r) for r in conn.execute(DEBT_SQL + f"WHERE {where} ORDER BY d.id DESC", args)]
+    for d in rows:
+        d["left"] = round(d["amount"] - d["back"] - d["lost"], 2)
+    return rows
+
+
+def get_debt(debt_id):
+    return next(iter(list_debts("d.id = ?", debt_id)), None)
+
+
+def sale_debt(key):
+    return next(iter(list_debts("d.sale_key = ?", key)), None)
+
+
+def owed():
+    """(должны бизнесу, должны лично владельцу)."""
+    debts = list_debts()
+    return (round(sum(d["left"] for d in debts if d["kind"] != "own"), 2),
+            round(sum(d["left"] for d in debts if d["kind"] == "own"), 2))
+
+
+def add_debt(client_id, kind, amount, note="", sale_key=None):
+    with closing(db()) as conn, conn:
+        return conn.execute(
+            "INSERT INTO debts (client_id, kind, amount, note, sale_key, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (client_id, kind, round(amount, 2), note, sale_key, now_text())).lastrowid
+
+
+def pay_debt(debt_id, amount, lost=0):
+    with closing(db()) as conn, conn:
+        conn.execute("INSERT INTO debt_pays (debt_id, amount, lost, created_at) VALUES (?, ?, ?, ?)",
+                     (debt_id, round(amount, 2), lost, now_text()))
+
+
+def write_off_debt(debt):
+    """Долг не вернут: наличка та же, капитал меньше. Личный долг капитала не касается."""
+    if debt["left"] <= 0:
+        return
+    if debt["kind"] != "own" and money_started():
+        ensure_snapshot()
+        add_money("loss", -debt["left"], cut(f"долг не вернули: {debt_client(debt)}", 80))
+    pay_debt(debt["id"], debt["left"], lost=1)
+
+
+def delete_debt(debt_id):
+    with closing(db()) as conn, conn:
+        conn.execute("DELETE FROM debt_pays WHERE debt_id = ?", (debt_id,))
+        conn.execute("DELETE FROM debts WHERE id = ?", (debt_id,))
+
+
+def debt_client(debt):
+    client = get_client(debt["client_id"])
+    return client["name"] if client else "неизвестный"
+
+
+def cancel_sale(key):
+    """Вызывается перед отменой продажи: убирает её долг и оставляет строку в истории.
+    Возвращает, сколько клиент уже заплатил, если был долг, иначе None."""
+    sale, debt = get_sale(key), sale_debt(key)
+    with closing(db()) as conn, conn:
+        conn.execute(
+            "INSERT INTO cancels (client_id, title, price, sold_at, debt, warranty, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (sale["client_id"], sale["title"], sale["price"], sale["at"], debt["left"] if debt else 0,
+             sale["warranty"], now_text()))
+    if debt is None:
+        return None
+    if debt["lost"] and money_started():  # списанное раньше: продажи нет, значит и потери нет
+        ensure_snapshot()
+        add_money("loss", debt["lost"], "списанный долг: продажа отменена")
+    delete_debt(debt["id"])
+    return round(sale["price"] - debt["left"] - debt["lost"], 2)
+
+
+def detach_sale_debt(key):
+    """Продажу стёрли из истории, а деньги клиент всё ещё должен."""
+    with closing(db()) as conn, conn:
+        conn.execute("UPDATE debts SET kind = 'biz', sale_key = NULL WHERE sale_key = ?", (key,))
+
+
+def erase_note(key):
+    debt = sale_debt(key)
+    return (f"\n<i>Долг {money_text(debt['left'])} останется за клиентом: {esc(debt_client(debt))}.</i>"
+            if debt and debt["left"] > 0 else "")
+
+
+def list_cancels():
+    with closing(db()) as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM cancels ORDER BY id DESC")]
+
+
+def cancel_text(c):
+    bits = ([f"был долг {money_text(c['debt'])}"] if c["debt"] else []) \
+        + ([f"гарантия до {day_text(c['warranty'])}"] if c["warranty"] else [])
+    return f"↩️ Продажа отменена: {c['title']} за {money_text(c['price'])}" + (f" ({', '.join(bits)})" if bits else "")
+
+
+# --- сроки ---
+def add_months(day, months):
+    month = day.month - 1 + months
+    year, month = day.year + month // 12, month % 12 + 1
+    last = (date(year + month // 12, month % 12 + 1, 1) - timedelta(days=1)).day
+    return date(year, month, min(day.day, last))
+
+
+TERM_RE = re.compile(r"(?:через\s+)?(\d{1,4})?\s*(д|дн\w*|день|нед\w*|мес\w*|год\w*|лет)?\.?")
+
+
+def parse_term(text, start):
+    """«10», «2 недели», «месяц», «завтра» или дата -> день после start. None, если не подошло."""
+    text = text.strip().lower()
+    try:
+        match = TERM_RE.fullmatch(text)
+        if text == "завтра":
+            end = start + timedelta(days=1)
+        elif text and match:
+            number, unit = int(match[1] or 1), match[2] or "д"
+            if unit.startswith("нед"):
+                end = start + timedelta(days=7 * number)
+            elif unit.startswith("д"):
+                end = start + timedelta(days=number)
+            else:
+                end = add_months(start, number * (1 if unit.startswith("мес") else 12))
+        else:
+            end = parse_day(text)
+            if end and end <= start and len(re.findall(r"\d+", text)) == 2:  # «10.01» в декабре — это уже следующий год
+                end = end.replace(year=end.year + 1)
+    except (ValueError, OverflowError):
+        return None
+    return end if end and start < end <= start + timedelta(days=3660) else None
+
+
+def set_warranty(key, day):
+    kind, item_id = key.split(":")
+    with closing(db()) as conn, conn:
+        conn.execute(f"UPDATE {'parts' if kind == 'p' else 'builds'} SET warranty = ? WHERE id = ?", (day, int(item_id)))
+
+
+def warranty_line(day):
+    left = (date.fromisoformat(day) - now_dt().date()).days
+    if left < 0:
+        return f"🛡 Гарантия закончилась {day_text(day)}"
+    return f"🛡 Гарантия до {day_text(day)}, " + (f"ещё {left} дн." if left else "сегодня последний день")
+
+
+def sale_extra_lines(sale):
+    """Долг и гарантия в карточке продажи (пусто, если всё обычно)."""
+    lines, debt = [], sale_debt(sale["key"])
+    if debt and debt["left"] > 0:
+        paid = sale["price"] - debt["left"] - debt["lost"]
+        lines.append(f"💳 Долг: <b>{money_text(debt['left'])}</b> (заплачено {money_text(paid)})")
+    elif debt and debt["lost"]:
+        lines.append(f"💥 Долг списан: {money_text(debt['lost'])}")
+    elif debt:
+        lines.append(f"💳 Долг {money_text(debt['amount'])} возвращён")
+    if sale["warranty"]:
+        lines.append(warranty_line(sale["warranty"]))
+    return lines
+
+
+def sale_extra_rows(sale):
+    debt, row = sale_debt(sale["key"]), []
+    if debt:
+        row.append(btn("✅ Долг вернули", f"dt:pay:{debt['id']}") if debt["left"] > 0
+                   else btn("💳 Долг", f"dt:card:{debt['id']}"))
+    elif get_client(sale["client_id"]) and sale["price"] > 0:
+        row.append(btn("💳 Заплатили не всё", f"dt:sale:{sale['key']}"))
+    return [row + [btn("🛡 Гарантия", f"wr:ask:{sale['key']}")]]
+
+
+async def show_sale(message, key, edit):
+    """Итог продажи после вопроса «Кому?»."""
+    sale = get_sale(key)
+    extra = sale_extra_lines(sale)
+    kind, item_id = key.split(":")
+    row = [btn("💵 Открыть продажу", ("view:" if kind == "p" else "bld:") + item_id)]
+    if get_client(sale["client_id"]):
+        row.insert(0, btn("👤 К клиенту", f"k:card:{sale['client_id']}"))
+    await show(message, "\n".join(
+        [f"✅ Продано: <b>{esc(sale['title'])}</b> за {money_text(sale['price'])}", buyer_line(sale["client_id"]), ""]
+        + (extra or ["Заплатили всё, гарантии нет."])), kb(sale_extra_rows(sale) + [row]), edit)
+
+
+async def desk_ask(message, state, step, text, rows, edit, **data):
+    await client_ask(message, state, step, text, rows, edit, **data)
+    await state.set_state(DeskForm.waiting)
+
+
+@dp.callback_query(client_cb("sale", SALE_ARG))
+async def cb_sale(cb: CallbackQuery, state: FSMContext):
+    key = cb.data.split(":", 2)[2]
+    if await sale_exists(cb, key):
+        await state.clear()
+        await show_sale(cb.message, key, edit=True)
+        await cb.answer()
+
+
+# --- гарантия ---
+@dp.callback_query(F.data.regexp(r"^wr:(ask|own|14d|1m|3m|no):[pb]:\d+$"))
+async def cb_warranty(cb: CallbackQuery, state: FSMContext):
+    _, action, key = cb.data.split(":", 2)
+    if not await sale_exists(cb, key):
+        return
+    sale = get_sale(key)
+    back = [btn("⬅️ Назад", f"k:sale:{key}")]
+    if action == "ask":
+        await state.clear()
+        rows = [[btn(title, f"wr:{term}:{key}") for term, title in WARRANTY_TERMS.items()],
+                [btn("✏️ Свой срок", f"wr:own:{key}"), btn("Нет", f"wr:no:{key}")], back]
+        now = warranty_line(sale["warranty"]) if sale["warranty"] else "🛡 Сейчас гарантии нет."
+        await show(cb.message, f"💵 <b>{esc(sale['title'])}</b>\n{now}\n\nКакую гарантию даёшь? "
+                               "<i>Срок считается со дня продажи.</i>", kb(rows), True)
+    elif action == "own":
+        await desk_ask(cb.message, state, "warr",
+                       "🛡 Напиши срок гарантии: число дней, «2 месяца» или дату окончания, например 15.03.2027.",
+                       [back], True, sale=key)
+    else:
+        await state.clear()
+        start = sale_day(sale)
+        end = {"14d": start + timedelta(days=14), "1m": add_months(start, 1), "3m": add_months(start, 3)}.get(action)
+        set_warranty(key, end.isoformat() if end else None)
+        await show_sale(cb.message, key, edit=True)
+    await cb.answer()
+
+
+def sale_day(sale):
+    try:
+        return date.fromisoformat(str(sale["at"])[:10])
+    except ValueError:
+        return now_dt().date()
+
+
+# --- долги ---
+def debt_line(d):
+    note = f" · {d['note']}" if d["note"] else ""
+    return f"{DEBT_KINDS[d['kind']]}: {money_text(d['left'])}{note}"
+
+
+async def show_debt(message, debt_id, edit):
+    d = get_debt(debt_id)
+    lines = [f"💳 <b>Долг</b> · {esc(debt_client(d))}", "", DEBT_KINDS[d["kind"]] + (f" · {esc(d['note'])}" if d["note"] else ""),
+             f"Было: {money_text(d['amount'])}  ({day_text(d['created_at'])})", f"Осталось: <b>{money_text(d['left'])}</b>"]
+    if d["lost"]:
+        lines.append(f"💥 Списано: {money_text(d['lost'])}")
+    if d["kind"] == "own":
+        lines.append("<i>В капитал бизнеса не входит.</i>")
+    with closing(db()) as conn:
+        pays = conn.execute("SELECT * FROM debt_pays WHERE debt_id = ? AND lost = 0 ORDER BY id DESC", (debt_id,)).fetchall()
+    if pays:
+        lines += ["", "Вернули:"] + [f"{day_text(p['created_at'])} · {money_text(p['amount'])}" for p in pays[:10]]
+    rows = []
+    if d["left"] > 0:
+        rows += [[btn("✅ Долг вернули", f"dt:pay:{debt_id}")], [btn("💥 Не вернут, списать", f"dt:lost:{debt_id}")]]
+    if pays and not d["lost"]:
+        rows.append([btn("↩️ Убрать последний возврат", f"dt:undo:{debt_id}:{pays[0]['id']}")])
+    if not d["lost"]:
+        rows.append([btn("🗑 Записал по ошибке", f"dt:del:{debt_id}")])
+    if get_client(d["client_id"]):
+        rows.append([btn("⬅️ К клиенту", f"k:card:{d['client_id']}")])
+    elif d["sale_key"]:
+        rows.append([btn("⬅️ К продаже", f"k:sale:{d['sale_key']}")])
+    await show(message, "\n".join(lines), kb(rows), edit)
+
+
+@dp.callback_query(F.data == "dt:list")
+async def cb_debts(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    debts = [d for d in list_debts() if d["left"] > 0]
+    business, own = owed()
+    lines = ["💳 <b>Кто должен</b>"]
+    if debts:
+        lines += ["", f"Бизнесу: <b>{money_text(business)}</b> <i>(входит в капитал)</i>",
+                  f"Лично тебе: <b>{money_text(own)}</b> <i>(в капитал не входит)</i>"]
+    else:
+        lines += ["", "Никто ничего не должен 👍"]
+    rows = [[btn(cut(f"{'🤝' if d['kind'] == 'own' else '💳'} {debt_client(d)} · {money_text(d['left'])}"
+                     + (f" · {d['note']}" if d["note"] else ""), 100), f"dt:card:{d['id']}")] for d in debts[:50]]
+    rows.append([btn("💰 Капитал", "cap"), btn("👥 Клиенты", "k:list:0")])
+    await show(cb.message, "\n".join(lines), kb(rows), True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^dt:sale:[pb]:\d+$"))
+async def cb_debt_sale(cb: CallbackQuery, state: FSMContext):
+    key = cb.data.split(":", 2)[2]
+    if not await sale_exists(cb, key):
+        return
+    sale = get_sale(key)
+    client = get_client(sale["client_id"])
+    if client is None or sale_debt(key):
+        await cb.answer("Сначала укажи покупателя" if client is None else "Долг у этой продажи уже записан", show_alert=True)
+        return
+    await desk_ask(cb.message, state, "paid",
+                   f"💵 <b>{esc(sale['title'])}</b> за {money_text(sale['price'])}\n👤 {esc(client['name'])}\n\n"
+                   "Сколько заплатили сразу? Напиши сумму, 0 тоже можно. Остаток станет долгом.",
+                   [[btn("❌ Отмена", f"k:sale:{key}")]], True, sale=key)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^dt:(new|cl):\d+$"))
+async def cb_debt_client(cb: CallbackQuery, state: FSMContext):
+    _, action, client_id = cb.data.split(":")
+    client_id = int(client_id)
+    if not await client_exists(cb, client_id):
+        return
+    client = get_client(client_id)
+    if action == "new":
+        await desk_ask(cb.message, state, "debt",
+                       f"💳 <b>{esc(client['name'])}</b>\n\nКакой долг записать? Напиши сумму, можно с пометкой.\n"
+                       "<i>Например: 100 за ремонт</i>", [[btn("❌ Отмена", f"k:card:{client_id}")]], True, client_id=client_id)
+        await cb.answer()
+        return
+    debts = [d for d in list_debts("d.client_id = ?", client_id) if d["left"] > 0]
+    if not debts:
+        await cb.answer("Долгов уже нет", show_alert=True)
+    elif len(debts) == 1:
+        await ask_debt_back(cb.message, state, debts[0])
+        await cb.answer()
+    else:
+        await state.clear()
+        await show(cb.message, f"💳 <b>{esc(client['name'])}</b>\n\nКакой долг вернули?",
+                   kb([[btn(cut(debt_line(d), 100), f"dt:pay:{d['id']}")] for d in debts[:50]]
+                      + [[btn("⬅️ К клиенту", f"k:card:{client_id}")]]), True)
+        await cb.answer()
+
+
+async def ask_debt_back(message, state, debt):
+    await desk_ask(message, state, "back",
+                   f"💳 <b>{esc(debt_client(debt))}</b>\n{esc(debt_line(debt))}\n\n"
+                   f"Осталось {money_text(debt['left'])}. Сколько вернули? Нажми кнопку или напиши сумму.",
+                   [[btn(f"Всё: {money_text(debt['left'])}", f"dt:all:{debt['id']}")],
+                    [btn("❌ Отмена", f"dt:card:{debt['id']}")]], True, debt_id=debt["id"])
+
+
+@dp.callback_query(F.data.regexp(r"^dt:(own|biz):\d+$"))
+async def cb_debt_whose(cb: CallbackQuery, state: FSMContext):
+    _, kind, client_id = cb.data.split(":")
+    client_id, data = int(client_id), await state.get_data()
+    if data.get("step") != "whose" or data.get("client_id") != client_id:  # второе нажатие не создаст второй долг
+        await cb.answer("Кнопка устарела. Открой клиента заново", show_alert=True)
+        return
+    if not await client_exists(cb, client_id):
+        return
+    if kind == "biz":
+        cap = capital()
+        if cap is None or data["amount"] > cap["cash"]:
+            await cb.answer("Сначала введи деньги на руках в «💰 Капитал»." if cap is None else
+                            f"В наличке только {money_text(cap['cash'])}.", show_alert=True)
+            return
+    await state.clear()
+    add_debt(client_id, kind, data["amount"], data["note"])
+    await show_client(cb.message, client_id, edit=True)
+    await cb.answer("Долг записан")
+
+
+@dp.callback_query(F.data.regexp(r"^dt:(card|pay|all|lost|lostok|del|delok):\d+$") | F.data.regexp(r"^dt:undo:\d+:\d+$"))
+async def cb_debt(cb: CallbackQuery, state: FSMContext):
+    bits = cb.data.split(":")
+    action, debt_id = bits[1], int(bits[2])
+    d = get_debt(debt_id)
+    if d is None or (action in ("pay", "all", "lost", "lostok") and d["left"] <= 0):
+        await cb.answer("Этого долга уже нет" if d is None else "Этот долг уже закрыт", show_alert=True)
+        return
+    if action == "pay":
+        await ask_debt_back(cb.message, state, d)
+        await cb.answer()
+        return
+    await state.clear()
+    note = None
+    if action == "all":
+        pay_debt(debt_id, d["left"])
+        note = "Долг закрыт"
+    elif action == "undo":
+        with closing(db()) as conn, conn:
+            conn.execute("DELETE FROM debt_pays WHERE id = ? AND debt_id = ? AND lost = 0", (int(bits[3]), debt_id))
+        note = "Возврат убран"
+    elif action == "lostok":
+        write_off_debt(d)
+        note = "Долг списан"
+    elif action in ("lost", "del"):
+        own = d["kind"] == "own"
+        if action == "lost":
+            text = f"Списать долг {money_text(d['left'])}? Это нельзя отменить.\n" + (
+                "Капитал бизнеса не изменится." if own else "Капитал уменьшится на эту сумму, наличка останется прежней.")
+        else:
+            text = "Удалить запись о долге?\n" + (
+                "Капитал бизнеса не изменится." if own else "Бот будет считать, что эти деньги у тебя на руках.")
+        await show(cb.message, f"💳 {esc(debt_client(d))}\n\n{text}",
+                   kb([[btn("✅ Да", f"dt:{action}ok:{debt_id}"), btn("Отмена", f"dt:card:{debt_id}")]]), True)
+        await cb.answer()
+        return
+    elif action == "delok":
+        if d["lost"]:
+            await cb.answer("Этот долг уже списан", show_alert=True)
+            return
+        delete_debt(debt_id)
+        if get_client(d["client_id"]):
+            await show_client(cb.message, d["client_id"], edit=True)
+        else:
+            await show_clients(cb.message, True)
+        await cb.answer("Запись удалена")
+        return
+    await show_debt(cb.message, debt_id, edit=True)
+    await cb.answer(note)
+
+
+# --- отменённые продажи ---
+@dp.callback_query(F.data.regexp(r"^hc:\d+$"))
+async def cb_cancels(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    items = list_cancels()
+    part, nav = page_rows(items, int(cb.data.split(":")[1]), "hc")
+    lines = ["↩️ <b>Отменённые продажи</b>", f"Всего: {len(items)}"]
+    for c in part:
+        client = get_client(c["client_id"])
+        lines += ["", f"{day_text(c['created_at'])} {esc(cancel_text(c))}",
+                  f"<i>Продано {day_text(c['sold_at'])}" + (f" · 👤 {esc(client['name'])}" if client else "") + "</i>"]
+    await show(cb.message, "\n".join(lines), kb(nav + [[btn("⬅️ Назад", "hist")]]), True)
+    await cb.answer()
+
+
+# --- напоминания ---
+def list_reminders(where="r.status != 'done'", *args):
+    """Невыполненные напоминания, ближайшие первыми. status: wait — ждёт дня, sent — прислано, done — сделано."""
+    with closing(db()) as conn:
+        return [dict(r) for r in conn.execute(
+            f"SELECT r.*, c.name FROM reminders r JOIN clients c ON c.id = r.client_id WHERE {where} ORDER BY r.day, r.id", args)]
+
+
+def get_reminder(reminder_id):
+    return next(iter(list_reminders("r.id = ?", reminder_id)), None)
+
+
+def add_reminder(client_id, chat_id, day, text):
+    with closing(db()) as conn, conn:
+        return conn.execute("INSERT INTO reminders (client_id, chat_id, day, text, created_at) VALUES (?, ?, ?, ?, ?)",
+                            (client_id, chat_id, day, text, now_text())).lastrowid
+
+
+def update_reminder(reminder_id, status, day=None):
+    with closing(db()) as conn, conn:
+        conn.execute("UPDATE reminders SET status = ?, day = COALESCE(?, day) WHERE id = ?", (status, day, reminder_id))
+
+
+def reminder_text(r):
+    client = get_client(r["client_id"])
+    left = sum(d["left"] for d in list_debts("d.client_id = ?", r["client_id"]))
+    return "\n".join([f"⏰ <b>Напоминание</b> · {esc(client['name'])}"] + [esc(contact_text(x)) for x in client["contacts"]]
+                     + ([f"💳 Долг: {money_text(left)}"] if left > 0 else []) + ["", esc(r["text"])])
+
+
+def reminder_rows(r):
+    return [[btn("✅ Сделано", f"rm:done:{r['id']}"), btn("🕓 Отложить", f"rm:later:{r['id']}")],
+            [btn("👤 К клиенту", f"f:cl:{r['client_id']}")]]
+
+
+async def send_reminders(bot):
+    """Присылает наступившие напоминания тому, кто их поставил. Если бот не работал, пришлёт позже."""
+    now = now_dt()
+    if now.hour < REMIND_HOUR:
+        return
+    for r in list_reminders("r.status = 'wait' AND r.day <= ?", now.date().isoformat()):
+        if (ALLOWED_IDS and r["chat_id"] not in ALLOWED_IDS) or REMIND_RETRY.get(r["id"], now) > now:
+            continue
+        try:
+            await bot.send_message(r["chat_id"], reminder_text(r), reply_markup=kb(reminder_rows(r)))
+            update_reminder(r["id"], "sent")
+            REMIND_RETRY.pop(r["id"], None)
+        except Exception:
+            REMIND_RETRY[r["id"]] = now + timedelta(minutes=30)
+            logging.exception("Не получилось прислать напоминание %s", r["id"])
+
+
+async def reminder_loop(bot):
+    while True:
+        try:
+            await send_reminders(bot)
+        except Exception:
+            logging.exception("Ошибка напоминаний")
+        await asyncio.sleep(60)
+
+
+@dp.callback_query(F.data.regexp(r"^rm:new:\d+$"))
+async def cb_reminder_new(cb: CallbackQuery, state: FSMContext):
+    client_id = int(cb.data.split(":")[2])
+    if not await client_exists(cb, client_id):
+        return
+    rows = chunk([btn(title, f"rm:day:{client_id}:{n}") for n, title in REMIND_DAYS], 3)
+    await desk_ask(cb.message, state, "rday",
+                   f"⏰ <b>{esc(get_client(client_id)['name'])}</b>\n\nЧерез сколько дней напомнить?\n"
+                   "<i>Можно написать число дней или дату, например 15.03.</i>",
+                   rows + [[btn("❌ Отмена", f"k:card:{client_id}")]], True, client_id=client_id)
+    await cb.answer()
+
+
+async def ask_reminder_text(message, state, client_id, day, edit):
+    await desk_ask(message, state, "rtext",
+                   f"⏰ <b>{esc(get_client(client_id)['name'])}</b> · {day_text(day)} в {REMIND_HOUR}:00\n\nО чём напомнить? Напиши текст.",
+                   [[btn("❌ Отмена", f"k:card:{client_id}")]], edit, client_id=client_id, day=day)
+
+
+@dp.callback_query(F.data.regexp(r"^rm:day:\d+:\d{1,2}$"))
+async def cb_reminder_day(cb: CallbackQuery, state: FSMContext):
+    client_id, days = map(int, cb.data.split(":")[2:])
+    if await client_exists(cb, client_id):
+        day = (now_dt().date() + timedelta(days=days)).isoformat()
+        await ask_reminder_text(cb.message, state, client_id, day, edit=True)
+        await cb.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^rm:list:\d+$"))
+async def cb_reminders(cb: CallbackQuery, state: FSMContext):
+    """rm:list:0 — все, иначе одного клиента."""
+    await state.clear()
+    client_id = int(cb.data.split(":")[2])
+    items = list_reminders("r.status != 'done' AND r.client_id = ?", client_id) if client_id else list_reminders()
+    rows = [[btn(cut(f"{'❗️' if r['status'] == 'sent' else '⏰'} {day_text(r['day'])} {r['name']}: {r['text']}", 100),
+                 f"rm:card:{r['id']}")] for r in items[:50]]
+    rows.append([btn("⬅️ К клиенту", f"k:card:{client_id}") if client_id else btn("⬅️ К клиентам", "k:list:0")])
+    text = "❗️ — уже присылал, но «Сделано» не нажато." if items else "Напоминаний нет."
+    await show(cb.message, f"⏰ <b>Напоминания</b>\n\n<i>{text}</i>", kb(rows), True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^rm:(card|done|later|del):\d+$") | F.data.regexp(r"^rm:to:\d+:\d{1,2}$"))
+async def cb_reminder(cb: CallbackQuery):
+    # Напоминание приходит в любой момент, поэтому начатый в чате ввод здесь не сбрасывается
+    bits = cb.data.split(":")
+    action, r = bits[1], get_reminder(int(bits[2]))
+    if r is None or r["status"] == "done":
+        await cb.answer("Это напоминание уже закрыто", show_alert=True)
+        return
+    head, client_row = reminder_text(r), [btn("👤 К клиенту", f"f:cl:{r['client_id']}")]
+    if action in ("done", "del"):
+        update_reminder(r["id"], "done")
+        await show(cb.message, head + ("\n\n✅ <b>Сделано</b>" if action == "done" else "\n\n🗑 <b>Удалено</b>"),
+                   kb([client_row]), True)
+    elif action == "later":
+        await show(cb.message, head + "\n\n🕓 На сколько отложить?", kb([
+            [btn(title, f"rm:to:{r['id']}:{n}") for n, title in REMIND_DAYS[:3]],
+            [btn("⬅️ Назад", f"rm:card:{r['id']}")]]), True)
+    elif action == "to":
+        day = (now_dt().date() + timedelta(days=int(bits[3]))).isoformat()
+        update_reminder(r["id"], "wait", day)
+        await show(cb.message, head + f"\n\n🕓 Отложено до {day_text(day)}", kb([client_row]), True)
+    else:
+        await show(cb.message, head + f"\n\n📅 {day_text(r['day'])} в {REMIND_HOUR}:00", kb(
+            reminder_rows(r) + [[btn("🗑 Удалить", f"rm:del:{r['id']}"), btn("⬅️ К списку", "rm:list:0")]]), True)
+    await cb.answer()
+
+
+# --- ответы текстом ---
+@dp.message(DeskForm.waiting, F.text, ~F.text.startswith("/"))
+async def on_desk_text(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    step, key, client_id = data["step"], data.get("sale"), data.get("client_id")
+    text = " ".join(message.text.split())
+    sale = get_sale(key) if key else None
+    debt = get_debt(data["debt_id"]) if "debt_id" in data else None
+    if (key and sale is None) or (client_id is not None and get_client(client_id) is None) or ("debt_id" in data and debt is None):
+        await state.clear()
+        await message.answer("Этой записи уже нет. Открой «👥 Клиенты» заново.")
+        return
+    parsed = parse_money(text) if step in ("paid", "debt", "back") else None
+    today, error, day = now_dt().date(), None, None
+    if step == "whose":
+        error = "Выбери кнопкой выше, чьи это деньги."
+    elif step in ("paid", "debt", "back") and parsed is None:
+        error = "Не понял сумму 🤔 Напиши число, например 100."
+    elif step in ("debt", "back") and parsed[0] <= 0:
+        error = "Сумма должна быть больше нуля."
+    elif step == "paid" and parsed[0] > sale["price"]:
+        error = f"Это больше цены продажи ({money_text(sale['price'])}). Напиши, сколько заплатили сразу."
+    elif step == "back" and parsed[0] > debt["left"]:
+        error = f"Осталось только {money_text(debt['left'])}. Напиши сумму поменьше."
+    elif step in ("warr", "rday"):
+        day = parse_term(text, sale_day(sale) if step == "warr" else today)
+        if day is None:
+            error = "Не понял срок 🤔 Напиши число дней, например 10, или дату позже " + \
+                    ("дня продажи." if step == "warr" else "сегодняшней.")
+    elif step == "rtext" and len(text) > 500:
+        error = "Слишком длинно: можно до 500 символов."
+    if error:
+        await message.answer(error)
+        return
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
+    if step == "debt":
+        amount, note = parsed
+        await desk_ask(message, state, "whose", f"💳 {esc(get_client(client_id)['name'])} · <b>{money_text(amount)}</b>\n\nЧьи это деньги?",
+                       [[btn("🤝 Мои личные: капитал не меняется", f"dt:own:{client_id}")],
+                        [btn("💼 Бизнеса: из налички в «Мне должны»", f"dt:biz:{client_id}")],
+                        [btn("❌ Отмена", f"k:card:{client_id}")]], False, client_id=client_id, amount=amount, note=note)
+        return
+    if step == "rday":
+        await ask_reminder_text(message, state, client_id, day.isoformat(), edit=False)
+        return
+    await state.clear()
+    if step == "paid":
+        left = round(sale["price"] - parsed[0], 2)
+        if left > 0 and get_client(sale["client_id"]) and sale_debt(key) is None:
+            add_debt(sale["client_id"], "sale", left, cut(sale["title"], 60), key)
+        await show_sale(message, key, edit=False)
+    elif step == "warr":
+        set_warranty(key, day.isoformat())
+        await show_sale(message, key, edit=False)
+    elif step == "back":
+        pay_debt(debt["id"], parsed[0])
+        await show_debt(message, debt["id"], edit=False)
+    elif step == "rtext":
+        add_reminder(client_id, message.chat.id, data["day"], text)
+        await message.answer(f"⏰ Напомню {day_text(data['day'])} в {REMIND_HOUR}:00."
+                             + (" <i>В тестовом режиме напоминания не приходят.</i>" if TEST_DB.get() else ""))
         await show_client(message, client_id, edit=False)
 
 
@@ -6283,11 +7049,13 @@ async def main():
         logging.exception("Не получилось задать команды бота")
     await announce_update(bot)
     backup_task = asyncio.create_task(daily_backup(bot))
+    reminder_task = asyncio.create_task(reminder_loop(bot))
     print("Бот запущен. Остановить: Ctrl+C")
     try:
         await dp.start_polling(bot)
     finally:
         backup_task.cancel()
+        reminder_task.cancel()
         lock.close()
 
 
