@@ -79,7 +79,7 @@ BACKUP_HOUR = 23
 # Напоминания о клиентах (с 0.97) приходят в этот час нужного дня
 REMIND_HOUR = 11
 
-VERSION = "0.97"
+VERSION = "0.98"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -2030,7 +2030,7 @@ async def show_build(message, build_id, edit):
     rows.append([btn("✏️ Название сборки", f"bname:{build_id}")])
     if parts:
         rows.append([btn("💵 Продать сборку", f"bsell:{build_id}")])
-    rows.append([btn("🗑 Удалить сборку", f"bdel:{build_id}")])
+    rows.append([btn("🧩 Разобрать сборку" if parts else "🗑 Удалить сборку", f"bdel:{build_id}")])
     rows.append([btn("⬅️ К сборкам", "builds")])
     await show(message, "\n".join(lines), kb(rows), edit)
 
@@ -2956,10 +2956,10 @@ async def cb_build_delete(cb: CallbackQuery):
     spent = sum(e["amount"] for e in list_expenses(build_id))
     await show(
         cb.message,
-        f"Удалить сборку «{esc(build['name'])}»?\n"
-        f"Деталей в ней: {count}. Они вернутся в раздел комплектующих."
+        f"{'Разобрать' if count else 'Удалить'} сборку «{esc(build['name'])}»?\n"
+        f"Деталей в ней: {count}." + (" Они вернутся на склад, сборка исчезнет." if count else "")
         + (f"\nПрочие расходы ({money_text(spent)}) спишутся: эти деньги уже потрачены." if spent else ""),
-        kb([[btn("🗑 Да, удалить", f"bdelok:{build_id}"), btn("Отмена", f"bld:{build_id}")]]),
+        kb([[btn("🧩 Да, разобрать" if count else "🗑 Да, удалить", f"bdelok:{build_id}"), btn("Отмена", f"bld:{build_id}")]]),
         True,
     )
     await cb.answer()
@@ -2975,7 +2975,7 @@ async def cb_build_delete_ok(cb: CallbackQuery):
     if await build_sold_alert(cb, build):
         return
     delete_keeping_cash(lambda: delete_build(build_id), "loss", f"расходы сборки «{build['name']}»")
-    await cb.answer("Сборка удалена, детали вернулись")
+    await cb.answer("Готово, детали на складе")
     await show_builds(cb.message, edit=True)
 
 
@@ -3101,6 +3101,7 @@ async def cb_sell_build(cb: CallbackQuery, state: FSMContext):
 
 async def finish_sale(message, data, price, edit):
     """Записывает продажу. Для части позиции сначала отделяет проданные штуки."""
+    ensure_snapshot()  # если начался новый месяц, запомнить капитал до продажи
     if data["kind"] == "part":
         part = get_part(data["item_id"])
         if part is None or part["build_id"] or part["sold_price"] is not None:
@@ -4786,7 +4787,6 @@ MARGIN_FIELD = field("margin", "Целевая маржа", "number", minimum=1,
 MONEY_KINDS = {"start": "🏁 Стартовая сумма", "in": "➕ Вложение", "out": "➖ Личная трата",
                "biz": "🧾 Расход бизнеса", "srv": "🔧 Доход за работу", "fix": "✏️ Поправка", "loss": "💥 Списано"}
 MONEY_RE = re.compile(r"(\d{1,3}(?: \d{3})+|\d+)([.,]\d{1,2})?(?:\s+(.*))?", re.S)
-MONEY_LIMIT = 20  # сколько последних движений показывать
 
 
 def parse_money(text):
@@ -4984,24 +4984,21 @@ def money_line(move):
 
 
 def removable_moves():
-    """Удалить можно только движения этого месяца: прошлые уже вошли в запомненный капитал."""
-    snaps = list_snapshots()
-    after = snaps[-1]["money_id"] if snaps else 0
-    return [m for m in list_money(after) if m["kind"] in MONEY_REMOVABLE]
+    """Движения, которые можно изменить или удалить. С 0.98 и за прошлые месяцы: капитал пересчитается."""
+    return [m for m in list_money() if m["kind"] in MONEY_REMOVABLE]
 
 
-async def show_money_moves(message, edit):
+async def show_money_moves(message, edit, page=0):
     ensure_snapshot()
     moves = [m for m in list_money() if m["kind"] in MONEY_KINDS]
+    part, nav = page_rows(moves, page, "mv:list")
     lines = ["📒 <b>Движения денег</b>", "<i>Покупки и продажи бот учитывает сам, здесь их нет.</i>", ""]
-    lines += [f"{date_text(m['created_at'])} · {esc(money_line(m))}" for m in moves[:MONEY_LIMIT]]
-    if len(moves) > MONEY_LIMIT:
-        lines.append(f"<i>Показаны последние {MONEY_LIMIT} из {len(moves)}.</i>")
-    rows = [[btn(f"🗑 {money_line(m)}", f"capd:{m['id']}")] for m in removable_moves()[:10]]
+    lines += [f"{date_text(m['created_at'])} · {esc(money_line(m))}" for m in part]
+    rows = [[btn(cut(f"✏️ {day_text(m['created_at'])[:5]} {money_line(m)}", 100), f"mv:card:{m['id']}")]
+            for m in part if m["kind"] in MONEY_REMOVABLE]
     if rows:
-        lines += ["", "Записал по ошибке? Нажми на движение, чтобы удалить его."]
-    rows.append([btn("⬅️ Назад", "cap")])
-    await show(message, "\n".join(lines), kb(rows), edit)
+        lines += ["", "Ошибка? Нажми на движение, чтобы изменить или удалить его."]
+    await show(message, "\n".join(lines), kb(rows + nav + [[btn("⬅️ Назад", "cap")]]), edit)
 
 
 @dp.callback_query(F.data == "capl")
@@ -5014,17 +5011,17 @@ async def cb_money_moves(cb: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data.startswith("capd:") | F.data.startswith("capdok:"))
 async def cb_money_delete(cb: CallbackQuery):
     action, move_id = cb.data.split(":")
-    move = next((m for m in removable_moves() if m["id"] == int(move_id)), None)
+    move = get_move(int(move_id))
     if move is None:
-        await cb.answer("Это движение уже нельзя удалить. Поправь сумму на руках.", show_alert=True)
+        await cb.answer("Этого движения уже нет", show_alert=True)
         return
     if action == "capd":
-        await show(cb.message, f"Удалить движение?\n{esc(money_line(move))}\n\nДеньги на руках пересчитаются.",
-                   kb([[btn("🗑 Да, удалить", f"capdok:{move_id}"), btn("Отмена", "capl")]]), True)
+        await show(cb.message, f"Удалить движение?\n{esc(money_line(move))}\n\nДеньги на руках пересчитаются."
+                   + (" Рост того месяца и капитал следующих тоже." if is_past_move(move) else ""),
+                   kb([[btn("🗑 Да, удалить", f"capdok:{move_id}"), btn("Отмена", f"mv:card:{move_id}")]]), True)
         await cb.answer()
         return
-    with closing(db()) as conn, conn:
-        conn.execute("DELETE FROM money WHERE id = ?", (move["id"],))
+    delete_move(move)
     await cb.answer("Удалено")
     await show_money_moves(cb.message, edit=True)
 
@@ -5220,7 +5217,8 @@ BACKUP_TEXT = (
     "Он лежит в <b>закреплённом сообщении</b> вверху чата 📌 и каждый день в "
     f"{BACKUP_HOUR}:00 тихо заменяется свежим — без новых сообщений.\n\n"
     "<b>Восстановить:</b> пришли сюда файл <code>.db</code> из копии, а в подписи к файлу "
-    "напиши <code>/restore</code>. Текущая база перед заменой сохранится рядом."
+    "напиши <code>/restore</code>. Текущая база перед заменой сохранится.\n\n"
+    "<b>Копии по дням</b> хранятся на сервере: к любой можно вернуться кнопкой ниже (только владелец)."
 )
 
 
@@ -5231,7 +5229,7 @@ async def cb_backup_menu(cb: CallbackQuery, state: FSMContext):
         return
     await state.clear()
     await show(cb.message, BACKUP_TEXT,
-               kb([[btn("🔄 Обновить копию сейчас", "bksend")], [btn("⬅️ Назад", "home")]]), True)
+               backup_menu(cb.message.chat.id), True)
     await cb.answer()
 
 
@@ -5270,7 +5268,7 @@ async def on_restore(message: Message, state: FSMContext, bot: Bot):
         await message.answer(NO_BACKUP_IN_TEST)
         return
     await state.clear()
-    if not OWNER_ID or message.from_user.id != OWNER_ID:
+    if not is_owner(message.from_user.id):
         await message.answer("Восстановить базу может только владелец бота (первый id в OWNER_ID).")
         return
     if message.document.file_size and message.document.file_size > 50 * 1024 * 1024:
@@ -5288,23 +5286,10 @@ async def on_restore(message: Message, state: FSMContext, bot: Bot):
         incoming.unlink(missing_ok=True)
         await message.answer("Это не похоже на базу склада 🤔 Пришли файл .db из резервной копии.")
         return
-    keep = DATA_DIR / f"warehouse.before-restore_{now_dt().strftime('%Y-%m-%d_%H-%M')}.db"
-    keep.write_bytes(db_snapshot())
-    # Служебные отметки этого бота (где закреплённая копия, показана ли кнопка «Меню», черновик покупки)
-    # относятся к чатам, а не к складу: переносим их в восстановленную базу
-    with closing(db()) as conn:
-        chat_marks = [(r["key"], r["value"]) for r in conn.execute(
-            "SELECT key, value FROM settings WHERE key LIKE 'backup_msg:%' OR key LIKE 'menu_button:%' "
-            "OR key LIKE 'lot_draft:%'")]
-    with closing(sqlite3.connect(incoming)) as src, closing(db()) as dst:
-        src.backup(dst)
+    keep = swap_base(incoming)
     incoming.unlink(missing_ok=True)
-    init_db()  # если копия старой версии, добавит новые колонки
-    for key, value in chat_marks:
-        set_setting(key, value)
-    _ICON_CACHE.clear()
     await message.answer(f"✅ База восстановлена: деталей в ней {parts}.\n"
-                         f"Прежняя база сохранена в файл {keep.name}.")
+                         f"Прежняя база сохранена: «💾 Резервная копия» → «🕓 Вернуться к дате», {copy_text(keep)}.")
     await message.answer(home_text(), reply_markup=main_menu())
 
 
@@ -5331,6 +5316,10 @@ async def daily_backup(bot):
             ensure_snapshot()  # в начале месяца запомнить капитал
         except Exception:
             logging.exception("Не получилось запомнить капитал за месяц")
+        try:
+            auto_copy()
+        except Exception:
+            logging.exception("Не получилось сделать копию базы на сервере")
         try:
             now = now_dt()
             today = now.date().isoformat()
@@ -5421,12 +5410,12 @@ def get_sale(key):
         if p is None or p["sold_price"] is None:
             return None
         return {"key": key, "title": title_in_build(p), "price": p["sold_price"], "client_id": p["client_id"],
-                "at": p["sold_at"], "warranty": p["warranty"]}
+                "at": p["sold_at"], "warranty": p["warranty"], "cost": part_price(p) or 0}
     b = get_build(int(item_id))
     if b is None or b["status"] != "sold":
         return None
     return {"key": key, "title": b["name"], "price": b["sold_price"] or 0, "client_id": b["client_id"],
-            "at": b["sold_at"], "warranty": b["warranty"]}
+            "at": b["sold_at"], "warranty": b["warranty"], "cost": b["cost"] or 0}
 
 
 def set_buyer(key, client_id):
@@ -5466,12 +5455,12 @@ def update_appeal(appeal_id, key, value):
 
 
 def delete_appeal(appeal):
-    """Удаляет обращение и его доход. Доход прошлых месяцев уже вошёл в капитал: он остаётся."""
-    removable = {m["id"] for m in removable_moves()}
+    """Удаляет обращение и его доход за работу (и за прошлый месяц: рост пересчитается)."""
+    move = get_move(appeal["money_id"]) if appeal["money_id"] else None
     with closing(db()) as conn, conn:
         conn.execute("DELETE FROM appeals WHERE id = ?", (appeal["id"],))
-        if appeal["money_id"] in removable:
-            conn.execute("DELETE FROM money WHERE id = ?", (appeal["money_id"],))
+    if move:
+        delete_move(move)
 
 
 def client_stats():
@@ -5662,7 +5651,10 @@ async def show_client(message, client_id, edit):
     rows.append([btn("⏰ Напомнить", f"rm:new:{client_id}"), btn("➕ Обращение", f"k:ask:{client_id}")])
     if reminders:
         rows.append([btn(f"⏰ Напоминания ({len(reminders)})", f"rm:list:{client_id}")])
-    rows.append([btn("🔗 Привязать продажу", f"k:sales:{client_id}:0")])
+    link = [btn("🔗 Привязать продажу", f"k:sales:{client_id}:0")]
+    if len(all_clients()) > 1:
+        link.append(btn("🔀 Объединить", f"k:merge:{client_id}:0"))
+    rows.append(link)
     if events:
         rows.append([btn(f"🕓 Открыть историю ({len(events)})", f"k:hist:{client_id}:0")])
     rows.append([btn("✏️ Изменить", f"k:edit:{client_id}"), btn("⬅️ К клиентам", "k:list:0")])
@@ -5734,7 +5726,8 @@ async def ask_buyer(message, key):
     """Вопрос после продажи. Продажа уже записана, поэтому отвечать не обязательно."""
     sale = get_sale(key)
     rows = [[btn("👤 Выбрать клиента", f"k:pick:{key}:0")]] if all_clients() else []
-    rows += [[btn("➕ Новый клиент", f"k:newfor:{key}")], [btn("🚶 Неизвестный", f"k:buyer:{key}:0")]]
+    rows += [[btn("➕ Новый клиент", f"k:newfor:{key}")], [btn("🚶 Неизвестный", f"k:buyer:{key}:0")],
+             [btn("📅 Продал не сегодня", f"se:day:{key}")]]
     await show(message, f"✅ Продано: <b>{esc(sale['title'])}</b> за {money_text(sale['price'])}\n\nКому?", kb(rows), False)
 
 
@@ -5981,8 +5974,9 @@ async def cb_appeal(cb: CallbackQuery, state: FSMContext):
     elif action == "adel":
         paid = ""
         if appeal["paid"]:
-            paid = ("\nДоход за работу тоже удалится." if appeal["money_id"] in {m["id"] for m in removable_moves()}
-                    else "\nДоход за работу останется: он уже вошёл в капитал прошлого месяца.")
+            move = get_move(appeal["money_id"])
+            paid = "\nДоход за работу тоже удалится" + (
+                ", рост прошлого месяца пересчитается." if move and is_past_move(move) else ".")
         await show(cb.message, f"Удалить обращение?\n{appeal_head(appeal)}{paid}",
                    kb([[btn("🗑 Да, удалить", f"k:adelok:{appeal['id']}"), btn("Отмена", f"k:app:{appeal['id']}")]]), True)
         await cb.answer()
@@ -6124,7 +6118,7 @@ async def on_client_text(message: Message, state: FSMContext, bot: Bot):
             set_buyer(data["sale"], client_id)
         if same:
             await message.answer("Клиент с таким именем уже есть. Добавил ещё одного: если это тот же человек, "
-                                 "удали лишнего в «✏️ Изменить».")
+                                 "нажми «🔀 Объединить» в его карточке.")
         await ask_contacts(message, state, client_id, 1, edit=False)
     elif step == "contact":
         contacts, new = get_client(client_id)["contacts"], [data.get("kind") or guess_contact(text), text]
@@ -6166,7 +6160,7 @@ REMIND_RETRY = {}  # id напоминания -> когда пробовать 
 
 
 class DeskForm(StatesGroup):
-    waiting = State()  # step: paid/debt/whose/back/warr/rday/rtext
+    waiting = State()  # step: paid/debt/whose/back/warr/rday/rtext/sprice/sday/move/copies
 
 
 DEBT_SQL = ("SELECT d.*, COALESCE((SELECT SUM(amount) FROM debt_pays p WHERE p.debt_id = d.id AND p.lost = 0), 0) AS back, "
@@ -6306,6 +6300,10 @@ def parse_term(text, start):
     return end if end and start < end <= start + timedelta(days=3660) else None
 
 
+def warranty_end(start, term):
+    return start + timedelta(days=14) if term == "14d" else add_months(start, int(term[0]))
+
+
 def set_warranty(key, day):
     kind, item_id = key.split(":")
     with closing(db()) as conn, conn:
@@ -6341,7 +6339,8 @@ def sale_extra_rows(sale):
                    else btn("💳 Долг", f"dt:card:{debt['id']}"))
     elif get_client(sale["client_id"]) and sale["price"] > 0:
         row.append(btn("💳 Заплатили не всё", f"dt:sale:{sale['key']}"))
-    return [row + [btn("🛡 Гарантия", f"wr:ask:{sale['key']}")]]
+    return [row + [btn("🛡 Гарантия", f"wr:ask:{sale['key']}")],
+            [btn("✏️ Изменить цену", f"se:price:{sale['key']}"), btn("📅 Другая дата", f"se:day:{sale['key']}")]]
 
 
 async def show_sale(message, key, edit):
@@ -6352,8 +6351,12 @@ async def show_sale(message, key, edit):
     row = [btn("💵 Открыть продажу", ("view:" if kind == "p" else "bld:") + item_id)]
     if get_client(sale["client_id"]):
         row.insert(0, btn("👤 К клиенту", f"k:card:{sale['client_id']}"))
+    else:
+        row.insert(0, btn("🔗 Указать покупателя", f"k:who:{key}"))
     await show(message, "\n".join(
-        [f"✅ Продано: <b>{esc(sale['title'])}</b> за {money_text(sale['price'])}", buyer_line(sale["client_id"]), ""]
+        [f"✅ Продано: <b>{esc(sale['title'])}</b> за {money_text(sale['price'])}",
+         f"📅 {day_text(sale['at'])} · прибыль {profit_text(sale['price'] - sale['cost']) or '0'}",
+         buyer_line(sale["client_id"]), ""]
         + (extra or ["Заплатили всё, гарантии нет."])), kb(sale_extra_rows(sale) + [row]), edit)
 
 
@@ -6393,7 +6396,7 @@ async def cb_warranty(cb: CallbackQuery, state: FSMContext):
     else:
         await state.clear()
         start = sale_day(sale)
-        end = {"14d": start + timedelta(days=14), "1m": add_months(start, 1), "3m": add_months(start, 3)}.get(action)
+        end = warranty_end(start, action) if action in WARRANTY_TERMS else None
         set_warranty(key, end.isoformat() if end else None)
         await show_sale(cb.message, key, edit=True)
     await cb.answer()
@@ -6733,17 +6736,21 @@ async def on_desk_text(message: Message, state: FSMContext, bot: Bot):
     text = " ".join(message.text.split())
     sale = get_sale(key) if key else None
     debt = get_debt(data["debt_id"]) if "debt_id" in data else None
-    if (key and sale is None) or (client_id is not None and get_client(client_id) is None) or ("debt_id" in data and debt is None):
+    move = get_move(data["move_id"]) if "move_id" in data else None
+    if (key and sale is None) or (client_id is not None and get_client(client_id) is None) or ("debt_id" in data and debt is None) \
+            or ("move_id" in data and move is None):
         await state.clear()
         await message.answer("Этой записи уже нет. Открой «👥 Клиенты» заново.")
         return
-    parsed = parse_money(text) if step in ("paid", "debt", "back") else None
+    parsed = parse_money(text) if step in ("paid", "debt", "back", "sprice", "move") else None
+    if step == "move":
+        parsed = parsed or parse_note_money(text)
     today, error, day = now_dt().date(), None, None
     if step == "whose":
         error = "Выбери кнопкой выше, чьи это деньги."
-    elif step in ("paid", "debt", "back") and parsed is None:
+    elif step in ("paid", "debt", "back", "sprice", "move") and parsed is None:
         error = "Не понял сумму 🤔 Напиши число, например 100."
-    elif step in ("debt", "back") and parsed[0] <= 0:
+    elif step in ("debt", "back", "move") and parsed[0] <= 0:
         error = "Сумма должна быть больше нуля."
     elif step == "paid" and parsed[0] > sale["price"]:
         error = f"Это больше цены продажи ({money_text(sale['price'])}). Напиши, сколько заплатили сразу."
@@ -6754,6 +6761,19 @@ async def on_desk_text(message: Message, state: FSMContext, bot: Bot):
         if day is None:
             error = "Не понял срок 🤔 Напиши число дней, например 10, или дату позже " + \
                     ("дня продажи." if step == "warr" else "сегодняшней.")
+    elif step == "sday":
+        day = parse_past_day(text)
+        error = edit_sale_day(key, day) if day else "Не понял дату 🤔 Напиши день не позже сегодняшнего, например 23.12."
+    elif step == "sprice":
+        error = edit_sale_price(key, parsed[0])
+    elif step == "move":
+        error = edit_move(move, *parsed)
+    elif step == "copies":
+        limit = COPY_LIMITS[data["what"]]
+        if not is_owner(message.from_user.id) or TEST_DB.get() is not None:
+            error = "Копиями базы управляет только владелец бота и не в тестовом режиме."
+        elif not re.fullmatch(r"\d{1,3}", text) or not 1 <= int(text) <= limit:
+            error = f"Напиши число от 1 до {limit}."
     elif step == "rtext" and len(text) > 500:
         error = "Слишком длинно: можно до 500 символов."
     if error:
@@ -6776,6 +6796,13 @@ async def on_desk_text(message: Message, state: FSMContext, bot: Bot):
         if left > 0 and get_client(sale["client_id"]) and sale_debt(key) is None:
             add_debt(sale["client_id"], "sale", left, cut(sale["title"], 60), key)
         await show_sale(message, key, edit=False)
+    elif step in ("sday", "sprice"):  # уже записано при проверке выше
+        await show_sale(message, key, edit=False)
+    elif step == "move":
+        await show_move(message, get_move(move["id"]), edit=False)
+    elif step == "copies":
+        set_setting(f"copies_{data['what']}", int(text))
+        await show_copy_settings(message, edit=False)
     elif step == "warr":
         set_warranty(key, day.isoformat())
         await show_sale(message, key, edit=False)
@@ -6787,6 +6814,460 @@ async def on_desk_text(message: Message, state: FSMContext, bot: Bot):
         await message.answer(f"⏰ Напомню {day_text(data['day'])} в {REMIND_HOUR}:00."
                              + (" <i>В тестовом режиме напоминания не приходят.</i>" if TEST_DB.get() else ""))
         await show_client(message, client_id, edit=False)
+
+
+# --- исправление записанного (с 0.98) ---
+# Рост месяца = капитал в начале следующего месяца минус в начале этого. Поэтому правка прошлого сдвигает
+# запомненный капитал (capital_snaps) всех месяцев, в которых исправленная запись уже была учтена.
+# cash сдвигается вместе с total: раскладка снимка по частям нигде не показывается.
+def shift_snapshots(diff, where, value):
+    with closing(db()) as conn, conn:
+        conn.execute(f"UPDATE capital_snaps SET total = ROUND(total + ?, 2), cash = ROUND(cash + ?, 2) WHERE {where} ?",
+                     (diff, diff, value))
+
+
+def get_move(move_id):
+    """Движение, которое можно изменить или удалить. Прошлые месяцы тоже."""
+    return next((m for m in removable_moves() if m["id"] == move_id), None)
+
+
+def is_past_move(move):
+    snaps = list_snapshots()
+    return len(snaps) > 1 and move["id"] <= snaps[-1]["money_id"]
+
+
+def delete_move(move):
+    ensure_snapshot()
+    with closing(db()) as conn, conn:
+        gone = conn.execute("DELETE FROM money WHERE id = ?", (move["id"],)).rowcount
+    if gone:
+        shift_snapshots(-move["delta"], "money_id >=", move["id"])
+
+
+def edit_move(move, amount, note):
+    """amount без знака. Возвращает текст ошибки или None."""
+    ensure_snapshot()
+    signed = -amount if move["kind"] in ("out", "biz") else amount
+    diff, cash = round(signed - move["amount"], 2), capital()["cash"]
+    if diff < 0 and move["kind"] in ("out", "biz") and -diff > cash:
+        return f"На руках только {money_text(cash)}, на столько больше записать нельзя. Напиши сумму поменьше."
+    with closing(db()) as conn, conn:
+        conn.execute("UPDATE money SET amount = ROUND(amount + ?, 2), delta = ROUND(delta + ?, 2), note = ? WHERE id = ?",
+                     (diff, diff, note or move["note"], move["id"]))
+    shift_snapshots(diff, "money_id >=", move["id"])
+    return None
+
+
+def start_moment():
+    """Когда введена стартовая сумма («YYYY-MM-DD HH:MM»). None, если учёт денег не начат."""
+    with closing(db()) as conn:
+        row = conn.execute("SELECT created_at FROM money WHERE kind = 'start'").fetchone()
+    return row["created_at"] if row else None
+
+
+def set_sale_field(key, column, value):
+    kind, item_id = key.split(":")
+    if column not in ("sold_price", "sold_at"):
+        raise ValueError(column)
+    with closing(db()) as conn, conn:
+        conn.execute(f"UPDATE {'parts' if kind == 'p' else 'builds'} SET {column} = ? WHERE id = ?", (value, int(item_id)))
+
+
+def edit_sale_price(key, price):
+    """Новая цена записанной продажи. Если есть долг, заплаченное не меняется, меняется долг.
+    Возвращает текст ошибки или None."""
+    sale, debt = get_sale(key), sale_debt(key)
+    diff = round(price - sale["price"], 2)
+    if not diff:
+        return None
+    is_open = debt is not None and debt["left"] > 0
+    if is_open and debt["left"] + diff < 0:
+        return (f"Клиент уже заплатил {money_text(sale['price'] - debt['left'] - debt['lost'])}, "
+                f"цена не может быть меньше {money_text(sale['price'] - debt['left'])}.")
+    ensure_snapshot()
+    set_sale_field(key, "sold_price", round(price, 2))
+    if is_open:
+        amount = round(debt["amount"] + diff, 2)
+        if amount <= 0:
+            delete_debt(debt["id"])
+        else:
+            with closing(db()) as conn, conn:
+                conn.execute("UPDATE debts SET amount = ? WHERE id = ?", (amount, debt["id"]))
+    start = start_moment()
+    if start and str(sale["at"]) < start:
+        # Продано до начала учёта: деньги на руках тогда пересчитали вживую, они верные. Меняется только долг
+        if is_open:
+            shift_snapshots(diff, "day >=", "")
+        else:
+            with closing(db()) as conn, conn:
+                conn.execute("UPDATE money SET delta = ROUND(delta - ?, 2) WHERE kind = 'start'", (diff,))
+    else:
+        shift_snapshots(diff, "day >", str(sale["at"])[:10])
+    return None
+
+
+def edit_sale_day(key, day):
+    """Новая дата записанной продажи: прибыль переходит в другой месяц. Возвращает текст ошибки или None."""
+    sale, start = get_sale(key), start_moment()
+    old, new, clock = str(sale["at"])[:10], day.isoformat(), str(sale["at"])[11:16] or "12:00"
+    if day > now_dt().date():
+        return "Эта дата ещё не наступила."
+    if start:
+        early = str(sale["at"]) < start
+        if early and new > start[:10]:
+            return f"Деньги бот считает с {day_text(start)}, а эта продажа была раньше. Поставить дату позже нельзя."
+        if not early and new < start[:10]:
+            return f"Деньги бот считает с {day_text(start)}. Более раннюю дату этой продаже поставить нельзя."
+        if new == start[:10]:  # продажа должна остаться по ту же сторону от начала учёта
+            clock = ("00:00" if clock >= start[11:] else clock) if early else max(clock, start[11:])
+    ensure_snapshot()
+    set_sale_field(key, "sold_at", f"{new} {clock}")
+    profit = round(sale["price"] - sale["cost"], 2)
+    if start and str(sale["at"]) < start:
+        pass  # продажа до начала учёта есть в каждом снимке, её прибыль никуда не переходит
+    elif new < old:
+        shift_snapshots(profit, "day > ? AND day <=".replace("?", f"'{new}'"), old)
+    elif new > old:
+        shift_snapshots(-profit, "day > ? AND day <=".replace("?", f"'{old}'"), new)
+    if sale["warranty"]:  # обычный срок считается со дня продажи; свою дату окончания не трогаем
+        was = date.fromisoformat(old)
+        for term in WARRANTY_TERMS:
+            if sale["warranty"] == warranty_end(was, term).isoformat():
+                set_warranty(key, warranty_end(day, term).isoformat())
+                break
+    return None
+
+
+def parse_past_day(text):
+    """«вчера», «23.12» или «23.12.2026» -> день не позже сегодняшнего. None, если не подошло."""
+    today, words = now_dt().date(), {"сегодня": 0, "вчера": 1, "позавчера": 2}
+    text = text.strip().lower()
+    if text in words:
+        return today - timedelta(days=words[text])
+    day = parse_day(text)
+    if day and day > today and len(re.findall(r"\d+", text)) == 2:  # «30.12» в январе — это прошлый год
+        try:
+            day = day.replace(year=day.year - 1)
+        except ValueError:
+            return None
+    return day if day and date(2000, 1, 1) <= day <= today else None
+
+
+@dp.callback_query(F.data.regexp(r"^se:(price|day):[pb]:\d+$") | F.data.regexp(r"^se:set:[pb]:\d+:[012]$"))
+async def cb_sale_edit(cb: CallbackQuery, state: FSMContext):
+    bits = cb.data.split(":")
+    action, key = bits[1], ":".join(bits[2:4])
+    if not await sale_exists(cb, key):
+        return
+    sale = get_sale(key)
+    cancel = [btn("❌ Отмена", f"k:sale:{key}")]
+    if action == "price":
+        await desk_ask(cb.message, state, "sprice",
+                       f"💵 <b>{esc(sale['title'])}</b>\nСейчас продано за {money_text(sale['price'])}\n\n"
+                       "За сколько продал на самом деле? Напиши цену.", [cancel], True, sale=key)
+    elif action == "day":
+        await desk_ask(cb.message, state, "sday",
+                       f"📅 <b>{esc(sale['title'])}</b>\nСейчас дата продажи: {day_text(sale['at'])}\n\n"
+                       "Когда продал? Нажми кнопку или напиши дату, например 23.12.",
+                       [[btn("Сегодня", f"se:set:{key}:0"), btn("Вчера", f"se:set:{key}:1"),
+                         btn("Позавчера", f"se:set:{key}:2")], cancel], True, sale=key)
+    else:
+        error = edit_sale_day(key, now_dt().date() - timedelta(days=int(bits[4])))
+        if error:
+            await cb.answer(error, show_alert=True)
+            return
+        await state.clear()
+        await show_sale(cb.message, key, edit=True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^mv:(list|card|edit):\d+$"))
+async def cb_move(cb: CallbackQuery, state: FSMContext):
+    _, action, number = cb.data.split(":")
+    if action == "list":
+        await state.clear()
+        await show_money_moves(cb.message, True, int(number))
+        await cb.answer()
+        return
+    move = get_move(int(number))
+    if move is None or (action == "edit" and move["kind"] == "fix"):
+        await cb.answer("Этого движения уже нет", show_alert=True)
+        return
+    if action == "edit":
+        await desk_ask(cb.message, state, "move",
+                       f"{esc(money_line(move))}\n\nКакая сумма правильная? Можно с новой пометкой, например: 25 такси.",
+                       [[btn("❌ Отмена", f"mv:card:{move['id']}")]], True, move_id=move["id"])
+    else:
+        await state.clear()
+        await show_move(cb.message, move, True)
+    await cb.answer()
+
+
+async def show_move(message, move, edit):
+    lines = ["📒 <b>Движение денег</b>", "", esc(money_line(move)), f"📅 {day_text(move['created_at'])}"]
+    if is_past_move(move):
+        lines += ["", "<i>Это прошлый месяц. После правки рост того месяца и капитал следующих пересчитаются.</i>"]
+    row = [btn("🗑 Удалить", f"capd:{move['id']}")]
+    if move["kind"] != "fix":
+        row.insert(0, btn("✏️ Изменить", f"mv:edit:{move['id']}"))
+    await show(message, "\n".join(lines), kb([row, [btn("⬅️ К движениям", "capl")]]), edit)
+
+
+# --- объединение клиентов (с 0.98) ---
+def merge_clients(keep_id, gone_id):
+    """Всё от второй карточки переходит к первой, вторая удаляется."""
+    keep, gone = get_client(keep_id), get_client(gone_id)
+    contacts = keep["contacts"] + [x for x in gone["contacts"] if x not in keep["contacts"]]
+    note = "; ".join(x for x in dict.fromkeys((keep["note"], gone["note"])) if x)
+    with closing(db()) as conn, conn:
+        for table in ("parts", "builds", "appeals", "debts", "cancels", "reminders"):
+            conn.execute(f"UPDATE {table} SET client_id = ? WHERE client_id = ?", (keep_id, gone_id))
+        conn.execute("UPDATE clients SET contacts = ?, source = ?, note = ?, created_at = ? WHERE id = ?",
+                     (json.dumps(contacts, ensure_ascii=False), keep["source"] or gone["source"], note,
+                      min(keep["created_at"], gone["created_at"]), keep_id))
+        conn.execute("DELETE FROM clients WHERE id = ?", (gone_id,))
+
+
+@dp.callback_query(client_cb("merge", r":\d+:\d+"))
+async def cb_merge_pick(cb: CallbackQuery, state: FSMContext):
+    client_id, page = map(int, cb.data.split(":")[2:])
+    if not await client_exists(cb, client_id):
+        return
+    await state.clear()
+    stats = client_stats()
+    name = stats.pop(client_id)["client"]["name"]
+    words = set(re.findall(r"\w+", name.lower()))
+    others = sorted(stats.values(), key=lambda s: s["last"], reverse=True)
+    others.sort(key=lambda s: -len(words & set(re.findall(r"\w+", s["client"]["name"].lower()))))  # похожие имена сверху
+    part, nav = page_rows(others, page, f"k:merge:{client_id}")
+    rows = [[client_button(s, f"k:mask:{client_id}:{s['client']['id']}")] for s in part] + nav
+    await show(cb.message, f"🔀 <b>{esc(name)}</b>\n\nКакая карточка — тот же человек? Сверху похожие имена.",
+               kb(rows + [[btn("⬅️ К клиенту", f"k:card:{client_id}")]]), True)
+    await cb.answer()
+
+
+@dp.callback_query(client_cb("(?:mask|mok)", r":\d+:\d+"))
+async def cb_merge(cb: CallbackQuery, state: FSMContext):
+    _, action, keep_id, gone_id = cb.data.split(":")
+    keep_id, gone_id = int(keep_id), int(gone_id)
+    if keep_id == gone_id or not (await client_exists(cb, keep_id) and await client_exists(cb, gone_id)):
+        return
+    await state.clear()
+    if action == "mok":
+        merge_clients(keep_id, gone_id)
+        await show_client(cb.message, keep_id, edit=True)
+        await cb.answer("Карточки объединены")
+        return
+    s, name = client_stats()[gone_id], esc(get_client(keep_id)["name"])
+    waiting = len(list_reminders("r.status != 'done' AND r.client_id = ?", gone_id))
+    await show(cb.message, f"🔀 Останется: <b>{name}</b>\nУдалится: <b>{esc(s['client']['name'])}</b>\n\n"
+               f"К «{name}» перейдут: покупок {len(s['sales'])}, обращений {len(s['appeals'])}, долгов {len(s['debts'])}, "
+               f"напоминаний {waiting}, контактов {len(s['client']['contacts'])}.\nДеньги не изменятся. Отменить это нельзя.",
+               kb([[btn("✅ Объединить", f"k:mok:{keep_id}:{gone_id}")],
+                   [btn("🔄 Оставить другую", f"k:mask:{gone_id}:{keep_id}")],
+                   [btn("❌ Отмена", f"k:card:{keep_id}")]]), True)
+    await cb.answer()
+
+
+# --- копии базы на сервере (с 0.98) ---
+# Папка copies рядом с базой. auto_… — по расписанию, before_… — база перед возвратом или /restore.
+COPY_RE = re.compile(r"(auto|before)_(\d{4}-\d\d-\d\d)_(\d\d)(\d\d)(\d\d)")
+COPY_EVERY, COPY_KEEP = (1, 2, 3, 7), (7, 14, 30, 60)
+COPY_LIMITS = {"every": 30, "keep": 365}
+
+
+def is_owner(user_id):
+    return bool(OWNER_ID) and user_id == OWNER_ID
+
+
+def copies_on():
+    return get_setting_text("copies_on") != "0"
+
+
+def copies_every():
+    return max(1, int(get_setting_number("copies_every", 1)))
+
+
+def copies_keep():
+    return max(1, int(get_setting_number("copies_keep", 14)))
+
+
+def every_text(n):
+    return "каждый день" if n == 1 else f"раз в {plural(n, 'день', 'дня', 'дней')}"
+
+
+def list_copies():
+    """Имена копий без .db, новые первыми."""
+    folder = DATA_DIR / "copies"
+    names = [p.stem for p in folder.glob("*.db") if COPY_RE.fullmatch(p.stem)] if folder.exists() else []
+    return sorted(names, key=lambda n: n.split("_", 1)[1], reverse=True)
+
+
+def copy_path(name):
+    return DATA_DIR / "copies" / f"{name}.db"
+
+
+def copy_day(name):
+    return date.fromisoformat(COPY_RE.fullmatch(name)[2])
+
+
+def copy_text(name):
+    kind, day, hour, minute, _ = COPY_RE.fullmatch(name).groups()
+    return f"{day_text(day)} {hour}:{minute}" + (" · перед возвратом" if kind == "before" else "")
+
+
+def make_copy(kind):
+    """Копия текущей базы. Файл получает своё имя, только когда записан целиком и проверен."""
+    folder = DATA_DIR / "copies"
+    folder.mkdir(parents=True, exist_ok=True)
+    name, tmp = f"{kind}_{now_dt().strftime('%Y-%m-%d_%H%M%S')}", folder / "new.tmp"
+    tmp.unlink(missing_ok=True)
+    with closing(db()) as src, closing(sqlite3.connect(tmp)) as dst:
+        src.backup(dst)
+        if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+            raise sqlite3.DatabaseError("копия базы не прошла проверку")
+    tmp.replace(copy_path(name))
+    return name
+
+
+def auto_copy():
+    """Копия по расписанию: в BACKUP_HOUR раз в copies_every() дней. Самая первая — сразу.
+    Лишние удаляются только после новой копии. Возвращает имя новой копии или None."""
+    if not copies_on():
+        return None
+    now, old = now_dt(), [n for n in list_copies() if n.startswith("auto_")]
+    evening = now.hour >= BACKUP_HOUR
+    if old:
+        passed = (now.date() - copy_day(old[0])).days
+        morning = passed == 0 and evening and int(COPY_RE.fullmatch(old[0])[3]) < BACKUP_HOUR  # днём сделана первая копия
+        if not (morning or (passed >= copies_every() and evening) or passed > copies_every()):
+            return None
+    name = make_copy("auto")
+    limit = now.date() - timedelta(days=copies_keep())
+    for other in list_copies():
+        if other != name and (copy_day(other) <= limit or (other.startswith("auto_") and copy_day(other) == now.date())):
+            copy_path(other).unlink(missing_ok=True)
+    return name
+
+
+def base_summary(path):
+    """Что внутри файла базы, одной строкой. None, если это не база склада."""
+    try:
+        with closing(sqlite3.connect(path)) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if not {"parts", "builds"} <= tables or conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                return None
+            parts = conn.execute("SELECT COUNT(*) FROM parts").fetchone()[0]
+            builds = conn.execute("SELECT COUNT(*) FROM builds").fetchone()[0]
+            clients = conn.execute("SELECT COUNT(*) FROM clients").fetchone()[0] if "clients" in tables else 0
+    except sqlite3.DatabaseError:
+        return None
+    return f"деталей {parts}, сборок {builds}, клиентов {clients}"
+
+
+CHAT_MARKS = ("key LIKE 'backup_msg:%' OR key LIKE 'menu_button:%' OR key LIKE 'lot_draft:%' "
+              "OR key LIKE 'copies!_%' ESCAPE '!' OR key = 'last_backup'")
+
+
+def swap_base(path):
+    """Заменяет основную базу файлом path, прежнюю сохраняет в copies. Возвращает имя её копии.
+    Служебные отметки этого бота (закреплённая копия, кнопка «Меню», черновик покупки, настройки копий)
+    относятся к чатам, а не к складу: они переносятся в новую базу."""
+    keep = make_copy("before")
+    with closing(db()) as conn:
+        marks = [(r["key"], r["value"]) for r in conn.execute(f"SELECT key, value FROM settings WHERE {CHAT_MARKS}")]
+    with closing(sqlite3.connect(path)) as src, closing(db()) as dst:
+        src.backup(dst)
+    init_db()  # если копия старой версии, добавит новые колонки
+    with closing(db()) as conn, conn:
+        conn.execute(f"DELETE FROM settings WHERE {CHAT_MARKS}")
+    for key, value in marks:
+        set_setting(key, value)
+    _ICON_CACHE.clear()
+    REMIND_RETRY.clear()
+    return keep
+
+
+def backup_menu(user_id):
+    rows = [[btn("🔄 Обновить копию сейчас", "bksend")]]
+    if is_owner(user_id):
+        rows.append([btn(f"🕓 Вернуться к дате ({len(list_copies())})", "bc:list:0")])
+        rows.append([btn("⚙️ Настройки копий по дням", "bc:set")])
+    return kb(rows + [[btn("⬅️ Назад", "home")]])
+
+
+async def show_copy_settings(message, edit):
+    on, every, keep, names = copies_on(), copies_every(), copies_keep(), [n for n in list_copies() if n.startswith("auto_")]
+    lines = ["⚙️ <b>Копии по дням</b>", "",
+             f"Сейчас: <b>{'включены ✅' if on else 'выключены ⛔️'}</b>",
+             f"🔁 Делать: <b>{every_text(every)}</b> в {BACKUP_HOUR}:00",
+             f"🗄 Хранить: <b>{plural(keep, 'день', 'дня', 'дней')}</b>",
+             f"Последняя: {copy_text(names[0]) if names else 'ещё не было'} · всего {len(names)}", "",
+             "<i>Копии лежат на сервере. Лишние удаляются, когда сделана новая. Если выключить, "
+             "уже сделанные останутся. Закреплённый файл в чате работает отдельно.</i>"]
+
+    def mark(n, current, text):
+        return ("✅ " if n == current else "") + text
+
+    rows = [[btn("⛔️ Выключить" if on else "✅ Включить", f"bc:on:{0 if on else 1}")],
+            [btn(mark(n, every, "Каждый день" if n == 1 else f"Раз в {n} дн."), f"bc:every:{n}") for n in COPY_EVERY[:2]],
+            [btn(mark(n, every, f"Раз в {n} дн."), f"bc:every:{n}") for n in COPY_EVERY[2:]],
+            [btn(mark(n, keep, f"{n} дн."), f"bc:keep:{n}") for n in COPY_KEEP],
+            [btn("✏️ Своё: как часто", "bc:own:every"), btn("✏️ Своё: хранить", "bc:own:keep")],
+            [btn("⬅️ Назад", "bk")]]
+    await show(message, "\n".join(lines), kb(rows), edit)
+
+
+@dp.callback_query(F.data.regexp(r"^bc:(set|on:[01]|list:\d+|(every|keep):\d{1,3}|own:(every|keep)|(ask|ok):(auto|before)_[\d_-]+)$"))
+async def cb_copies(cb: CallbackQuery, state: FSMContext):
+    if TEST_DB.get() is not None:
+        await cb.answer(NO_BACKUP_IN_TEST, show_alert=True)
+        return
+    if not is_owner(cb.from_user.id):
+        await cb.answer("Копиями базы управляет только владелец бота", show_alert=True)
+        return
+    _, action, *rest = cb.data.split(":")
+    value = rest[0] if rest else ""
+    if action == "own":
+        text = ("Раз в сколько дней делать копию? Напиши число от 1 до 30." if value == "every"
+                else "Сколько дней хранить копии? Напиши число от 1 до 365.")
+        await desk_ask(cb.message, state, "copies", f"⚙️ {text}", [[btn("❌ Отмена", "bc:set")]], True, what=value)
+        await cb.answer()
+        return
+    await state.clear()
+    if action in ("set", "on", "every", "keep"):
+        if action != "set":
+            if action != "on" and not 1 <= int(value) <= COPY_LIMITS[action]:
+                await cb.answer("Кнопка устарела", show_alert=True)
+                return
+            set_setting(f"copies_{action}", int(value))
+        await show_copy_settings(cb.message, True)
+        await cb.answer(None if action == "set" else "Сохранено")
+    elif action == "list":
+        names = list_copies()
+        part, nav = page_rows(names, int(value), "bc:list")
+        text = "Выбери, к какой копии вернуться. Перед возвратом бот ещё раз спросит." if names else \
+            "Копий пока нет: первая появится в течение 10 минут." if copies_on() else "Копий нет, они выключены в настройках."
+        await show(cb.message, f"🕓 <b>Вернуться к дате</b>\n\n<i>{text}</i>",
+                   kb([[btn(copy_text(n), f"bc:ask:{n}")] for n in part] + nav + [[btn("⬅️ Назад", "bk")]]), True)
+        await cb.answer()
+    else:
+        found = COPY_RE.fullmatch(value) and copy_path(value).exists()
+        inside = base_summary(copy_path(value)) if found else None
+        if inside is None:
+            await cb.answer("Этот файл испорчен, вернуться к нему нельзя" if found else "Этой копии уже нет", show_alert=True)
+        elif action == "ask":
+            await show(cb.message, f"🕓 <b>Вернуться к {copy_text(value)}?</b>\n\nВ копии: {inside}\n"
+                       f"Сейчас: {base_summary(DB_PATH)}\n\n⚠️ Всё, что записано после этой копии, из базы пропадёт. "
+                       "Текущая база сохранится и появится в этом же списке: к ней тоже можно вернуться.",
+                       kb([[btn("✅ Да, вернуться", f"bc:ok:{value}")], [btn("❌ Отмена", "bc:list:0")]]), True)
+            await cb.answer()
+        else:
+            keep = swap_base(copy_path(value))
+            await show(cb.message, f"✅ База возвращена к {copy_text(value)}.\nВ ней: {inside}\n\n"
+                       f"Прежняя база сохранена: {copy_text(keep)}.",
+                       kb([[btn("🏠 Главное меню", "home")], [btn("🕓 К списку копий", "bc:list:0")]]), True)
+            await cb.answer("Готово")
 
 
 # --- поиск комплектующих (с 0.95) ------------------------------------------------------------------
