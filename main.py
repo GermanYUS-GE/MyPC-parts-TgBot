@@ -8,7 +8,9 @@
 Переменные, заданные через set BOT_TOKEN=..., важнее файла .env.
 """
 import asyncio
+import difflib
 import html
+import itertools
 import json
 import logging
 import math
@@ -76,10 +78,10 @@ DB_PATH = DATA_DIR / "warehouse.db"
 
 # Автобэкап: раз в день в это время (по TZ_HOURS) бот тихо обновляет закреплённый файл базы
 BACKUP_HOUR = 23
-# Напоминания о клиентах (с 0.97) приходят в этот час нужного дня
+# Планы без указанного времени (с 0.97) напоминают о себе в этот час нужного дня
 REMIND_HOUR = 11
 
-VERSION = "0.98"
+VERSION = "0.99"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -430,7 +432,7 @@ def db():
     return conn
 
 
-PART_COLS = "id, category, data, build_id, sold_price, sold_at, added_at, lot_id, client_id, warranty"
+PART_COLS = "id, category, data, build_id, sold_price, sold_at, added_at, lot_id, client_id, warranty, seller_id"
 
 
 def init_db():
@@ -542,6 +544,11 @@ def init_db():
             # warranty: последний день гарантии у проданного "YYYY-MM-DD" (с 0.97)
             if "warranty" not in [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN warranty TEXT")
+        # Продавцы (с 0.99): у кого куплено; kind карточки — client, seller или both
+        for table, name, kind in (("parts", "seller_id", "INTEGER"), ("lots", "seller_id", "INTEGER"),
+                                  ("clients", "kind", "TEXT NOT NULL DEFAULT 'client'")):
+            if name not in [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
         # Долги, их возвраты, отменённые продажи и напоминания (с 0.97), подробнее в разделе «ДОЛГИ»
         conn.execute(
             "CREATE TABLE IF NOT EXISTS debts ("
@@ -582,6 +589,12 @@ def init_db():
             "status TEXT NOT NULL DEFAULT 'wait', "
             "created_at TEXT NOT NULL)"
         )
+        # Планы (с 0.99): время, срок «до дня», прислано ли накануне, когда сделано. client_id = 0 — без клиента
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(reminders)")]
+        for name, kind in (("time", "TEXT"), ("deadline", "INTEGER NOT NULL DEFAULT 0"),
+                           ("early", "INTEGER NOT NULL DEFAULT 0"), ("done_at", "TEXT")):
+            if name not in cols:
+                conn.execute(f"ALTER TABLE reminders ADD COLUMN {name} {kind}")
         # С 0.7 статусов «готова/черновик» нет: все непроданные сборки просто «open»
         conn.execute("UPDATE builds SET status = 'open' WHERE status != 'sold'")
 
@@ -605,7 +618,7 @@ def _row_to_part(row):
     return {"id": row["id"], "cat": row["category"], "data": json.loads(row["data"]),
             "build_id": row["build_id"], "sold_price": row["sold_price"], "sold_at": row["sold_at"],
             "added_at": row["added_at"], "lot_id": row["lot_id"],
-            "client_id": row["client_id"], "warranty": row["warranty"]}
+            "client_id": row["client_id"], "warranty": row["warranty"], "seller_id": row["seller_id"]}
 
 
 def get_part(part_id):
@@ -786,7 +799,7 @@ def release_part(part_id):
     поступления), они сливаются в одну запись (количество и цена складываются).
     Возвращает id записи, где теперь лежит деталь."""
     with closing(db()) as conn, conn:
-        row = conn.execute("SELECT id, category, data, added_at, lot_id FROM parts WHERE id = ?",
+        row = conn.execute("SELECT id, category, data, added_at, lot_id, seller_id FROM parts WHERE id = ?",
                            (part_id,)).fetchone()
         if row is None:
             return None
@@ -797,8 +810,8 @@ def release_part(part_id):
         ident = identity(data)
         others = conn.execute(
             "SELECT id, data FROM parts WHERE category = ? AND id != ? "
-            "AND build_id IS NULL AND sold_price IS NULL AND added_at IS ? AND lot_id IS ?",
-            (row["category"], part_id, row["added_at"], row["lot_id"]),
+            "AND build_id IS NULL AND sold_price IS NULL AND added_at IS ? AND lot_id IS ? AND seller_id IS ?",
+            (row["category"], part_id, row["added_at"], row["lot_id"], row["seller_id"]),
         ).fetchall()
         for other in others:
             odata = json.loads(other["data"])
@@ -818,7 +831,7 @@ def release_part(part_id):
 def merge_in_build(build_id, part_id):
     """Одинаковые детали внутри одной сборки сливаются в одну строку (×N)."""
     with closing(db()) as conn, conn:
-        row = conn.execute("SELECT id, category, data, added_at, lot_id FROM parts WHERE id = ?",
+        row = conn.execute("SELECT id, category, data, added_at, lot_id, seller_id FROM parts WHERE id = ?",
                            (part_id,)).fetchone()
         if row is None:
             return part_id
@@ -828,8 +841,8 @@ def merge_in_build(build_id, part_id):
         ident = identity(data)
         others = conn.execute(
             "SELECT id, data FROM parts WHERE category = ? AND build_id = ? AND id != ? "
-            "AND added_at IS ? AND lot_id IS ?",
-            (row["category"], build_id, part_id, row["added_at"], row["lot_id"]),
+            "AND added_at IS ? AND lot_id IS ? AND seller_id IS ?",
+            (row["category"], build_id, part_id, row["added_at"], row["lot_id"], row["seller_id"]),
         ).fetchall()
         for other in others:
             odata = json.loads(other["data"])
@@ -859,7 +872,7 @@ def split_part(part_id, take):
     Возвращает id новой записи или None."""
     with closing(db()) as conn, conn:
         row = conn.execute(
-            "SELECT category, data, added_at, lot_id FROM parts "
+            "SELECT category, data, added_at, lot_id, seller_id FROM parts "
             "WHERE id = ? AND build_id IS NULL AND sold_price IS NULL",
             (part_id,),
         ).fetchone()
@@ -880,9 +893,9 @@ def split_part(part_id, take):
         data["count"] = count - take
         conn.execute("UPDATE parts SET data = ? WHERE id = ?",
                      (json.dumps(data, ensure_ascii=False), part_id))
-        cur = conn.execute("INSERT INTO parts (category, data, added_at, lot_id) VALUES (?, ?, ?, ?)",
+        cur = conn.execute("INSERT INTO parts (category, data, added_at, lot_id, seller_id) VALUES (?, ?, ?, ?, ?)",
                            (row["category"], json.dumps(new, ensure_ascii=False), row["added_at"],
-                            row["lot_id"]))
+                            row["lot_id"], row["seller_id"]))
         return cur.lastrowid
 
 
@@ -918,20 +931,20 @@ def split_different(part_id, take, key, value, price=None):
 # --- покупки целиком (с 0.8.5) ---
 def get_lot(lot_id):
     with closing(db()) as conn:
-        row = conn.execute("SELECT id, price, day, created_at FROM lots WHERE id = ?", (lot_id,)).fetchone()
+        row = conn.execute("SELECT id, price, day, created_at, seller_id FROM lots WHERE id = ?", (lot_id,)).fetchone()
     return dict(row) if row else None
 
 
-def save_lot(price, day, items):
+def save_lot(price, day, items, seller_id=None):
     """Записывает покупку и все её детали одной операцией. items: [(категория, data с ценой)].
     Возвращает id покупки."""
     with closing(db()) as conn, conn:
-        cur = conn.execute("INSERT INTO lots (price, day, created_at) VALUES (?, ?, ?)",
-                           (price, day, now_text()))
+        cur = conn.execute("INSERT INTO lots (price, day, created_at, seller_id) VALUES (?, ?, ?, ?)",
+                           (price, day, now_text(), seller_id))
         lot_id = cur.lastrowid
         for cat_key, data in items:
-            conn.execute("INSERT INTO parts (category, data, added_at, lot_id) VALUES (?, ?, ?, ?)",
-                         (cat_key, json.dumps(data, ensure_ascii=False), day, lot_id))
+            conn.execute("INSERT INTO parts (category, data, added_at, lot_id, seller_id) VALUES (?, ?, ?, ?, ?)",
+                         (cat_key, json.dumps(data, ensure_ascii=False), day, lot_id, seller_id))
         return lot_id
 
 
@@ -1550,6 +1563,8 @@ def render_card(part):
     lot = get_lot(part["lot_id"]) if part.get("lot_id") else None
     if lot:
         lines.append(f"🛒 Из покупки {day_text(lot['day'])} за {money_text(lot['price'])}")
+    if part.get("seller_id"):
+        lines.append(seller_line(part["seller_id"]))
     return "\n".join(lines)
 
 
@@ -1661,9 +1676,10 @@ def main_menu():
     cap = capital()
     return kb(([[btn("🚪 Выйти из теста", "testoff")]] if TEST_DB.get() else []) + [
         [btn("💰 Капитал" + (f": {money_text(cap['total'])}" if cap else ""), "cap")],
+        [btn(plans_title(), "rm:list:0")],
         [btn("🧩 Комплектующие", "parts")],
         [btn("🛠 Сборки", "builds")],
-        [btn("👥 Клиенты", "k:list:0")],
+        [btn("👥 Клиенты", "k:list:0"), btn("🏪 Продавцы", "sl:list:0")],
         [btn("📜 История и статистика", "hist")],
         [btn("💾 Резервная копия", "bk")],
     ])
@@ -1746,6 +1762,7 @@ async def show_card(message, part_id, edit):
         sale = get_sale(f"p:{part_id}")
         text += "\n" + "\n".join([buyer_line(part["client_id"])] + sale_extra_lines(sale))
         markup = kb(buyer_rows(f"p:{part_id}", part["client_id"]) + sale_extra_rows(sale) + [
+            [seller_btn("p", part_id, part["seller_id"])],
             [btn("↩️ Отменить продажу", f"unsell:{part_id}")],
             [btn("🗑 Удалить из истории", f"hdel:{part_id}")],
             [btn("⬅️ К истории", "hp")],
@@ -1763,6 +1780,7 @@ async def show_card(message, part_id, edit):
         else:
             text += "\nПока деталь в сборке, менять её нельзя."
             rows = [
+                [seller_btn("p", part_id, part["seller_id"])],
                 [btn("↩️ Убрать из сборки", f"unbuild:{part_id}")],
                 [btn("⬅️ К сборке", f"bld:{part['build_id']}")],
             ]
@@ -1772,6 +1790,7 @@ async def show_card(message, part_id, edit):
     if part["cat"] in BUILD_ORDER:  # «Прочее» в сборки не идёт
         rows.append([btn("🛠 Начать сборку с этой детали", f"build:{part_id}")])
     rows.append([btn("✏️ Изменить", f"edit:{part_id}"), btn("📅 Дата поступления", f"adate:{part_id}")])
+    rows.append([seller_btn("p", part_id, part["seller_id"])])
     if part_count(part) > 1:
         rows.append([btn("💵 Продать", f"sell:{part_id}"), btn("✂️ Отделить", f"split:{part_id}")])
         rows.append([btn("🔀 Штуки отличаются", f"diff:{part_id}")])
@@ -2597,7 +2616,9 @@ MENU_BUTTON_TEXT = f"Кнопка «{MENU_BUTTON}» внизу всегда от
 BOT_COMMANDS = [
     BotCommand(command="menu", description="Главное меню"),
     BotCommand(command="capital", description="Капитал и деньги на руках"),
+    BotCommand(command="plans", description="Планы и напоминания"),
     BotCommand(command="clients", description="Клиенты"),
+    BotCommand(command="sellers", description="Продавцы: у кого куплено"),
     BotCommand(command="backup", description="Обновить копию базы"),
     BotCommand(command="test", description="Тестовый режим: включить или выйти"),
     BotCommand(command="start", description="Перезапуск и кнопка «Меню»"),
@@ -4360,7 +4381,9 @@ async def show_lot(message, chat_id, edit):
         return
     items = draft["items"]
     shares, problem = lot_shares(draft["price"], items)
-    lines = [lot_head(draft), f"Деталей: {len(items)}", ""]
+    lines = [lot_head(draft), f"Деталей: {len(items)}"]
+    seller = get_client(draft.get("seller"))
+    lines += ([seller_line(seller["id"])] if seller else []) + [""]
     if not items:
         lines.append("Пока нет ни одной детали. Нажми «➕ Деталь».")
     rows = []
@@ -4379,6 +4402,7 @@ async def show_lot(message, chat_id, edit):
         rows.append([btn("⚖️ Подогнать пропорционально", "lotfit")])
     rows.append([btn(f"💰 Цена покупки: {money_text(draft['price'])}", "lotp"),
                  btn("📅 Дата", "lotd")])
+    rows.append([seller_btn("d", 0, draft.get("seller"))])
     if items:
         rows.append([btn("✅ Сохранить на склад", "lotsave")])
     rows.append([btn("🗑 Удалить черновик", "lotdel")])
@@ -4751,11 +4775,12 @@ async def cb_lot_save(cb: CallbackQuery, state: FSMContext):
         await cb.answer(problem, show_alert=True)
         return
     items = [(it["cat"], dict(it["data"], price=share)) for it, share in zip(draft["items"], shares)]
-    save_lot(draft["price"], draft.get("day"), items)
+    seller = get_client(draft.get("seller"))
+    save_lot(draft["price"], draft.get("day"), items, seller["id"] if seller else None)
     drop_draft(chat_id)
     lines = ["✅ <b>Покупка сохранена на склад</b>",
              f"{money_text(draft['price'])} · "
-             f"{day_text(draft.get('day')) if draft.get('day') else 'без даты'} · деталей: {len(items)}", ""]
+             f"{day_text(draft.get('day')) if draft.get('day') else 'без даты'} · деталей: {len(items)}"] + ([seller_line(seller["id"])] if seller else []) + [""]
     for (cat_key, data), it in zip(items, draft["items"]):
         lines.append(f"{ic(cat_key)} {esc(lot_item_title(it))} — {money_text(data['price'])}")
     await cb.answer("Сохранено")
@@ -5129,10 +5154,16 @@ async def cb_lots(cb: CallbackQuery, state: FSMContext):
 @dp.callback_query(F.data.startswith("lotinfo:"))
 async def cb_lot_info(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    lot = get_lot(int(cb.data.split(":")[1]))
-    if lot is None:
+    lot_id = int(cb.data.split(":")[1])
+    if get_lot(lot_id) is None:
         await cb.answer("Не найдено", show_alert=True)
         return
+    await show_lot_info(cb.message, lot_id, True)
+    await cb.answer()
+
+
+async def show_lot_info(message, lot_id, edit):
+    lot = get_lot(lot_id)
     r = lot_result(lot["id"])
     lines = [f"🛒 <b>Покупка {day_text(lot['day']) if lot['day'] else 'без даты'} "
              f"за {money_text(lot['price'])}</b>", "",
@@ -5149,8 +5180,9 @@ async def cb_lot_info(cb: CallbackQuery, state: FSMContext):
     lines.append(f"До окупаемости осталось: {money_text(rest)}" if rest > 0
                  else f"✅ Покупка окупилась, сверху {money_text(-rest)}")
     lines.append("<i>У деталей в проданных сборках выручка — их доля в цене сборки.</i>")
-    await show(cb.message, "\n".join(lines), kb([[btn("⬅️ К покупкам", "lots")]]), True)
-    await cb.answer()
+    if get_client(lot["seller_id"]):
+        lines.insert(1, seller_line(lot["seller_id"]))
+    await show(message, "\n".join(lines), kb([[seller_btn("l", lot_id, lot["seller_id"])], [btn("⬅️ К покупкам", "lots")]]), edit)
 
 
 # ---------------------------------------------------------------------------
@@ -5348,7 +5380,7 @@ class ClientForm(StatesGroup):
 
 def _row_to_client(row):
     return {"id": row["id"], "name": row["name"], "contacts": json.loads(row["contacts"]),
-            "source": row["source"], "note": row["note"], "created_at": row["created_at"]}
+            "source": row["source"], "note": row["note"], "created_at": row["created_at"], "kind": row["kind"]}
 
 
 def get_client(client_id):
@@ -5362,9 +5394,9 @@ def all_clients():
         return [_row_to_client(r) for r in conn.execute("SELECT * FROM clients ORDER BY id DESC")]
 
 
-def add_client(name):
+def add_client(name, kind="client"):
     with closing(db()) as conn, conn:
-        return conn.execute("INSERT INTO clients (name, created_at) VALUES (?, ?)", (name, now_text())).lastrowid
+        return conn.execute("INSERT INTO clients (name, created_at, kind) VALUES (?, ?, ?)", (name, now_text(), kind)).lastrowid
 
 
 def update_client(client_id, key, value):
@@ -5389,6 +5421,8 @@ def delete_client(client_id):
         conn.execute("DELETE FROM reminders WHERE client_id = ?", (client_id,))
         conn.execute("UPDATE parts SET client_id = NULL WHERE client_id = ?", (client_id,))
         conn.execute("UPDATE builds SET client_id = NULL WHERE client_id = ?", (client_id,))
+        conn.execute("UPDATE parts SET seller_id = NULL WHERE seller_id = ?", (client_id,))
+        conn.execute("UPDATE lots SET seller_id = NULL WHERE seller_id = ?", (client_id,))
         conn.execute("DELETE FROM appeals WHERE client_id = ?", (client_id,))
         conn.execute("DELETE FROM clients WHERE id = ?", (client_id,))
 
@@ -5464,7 +5498,8 @@ def delete_appeal(appeal):
 
 
 def client_stats():
-    """{id клиента: покупки, обращения и итоги}. Есть у каждого клиента."""
+    """{id: продажи ему, обращения, покупки у него (buys) и итоги}. Есть у каждого клиента и продавца."""
+    purchases = all_purchases()
     out = {c["id"]: {"client": c, "sales": [], "appeals": [], "debts": [], "cancels": []} for c in all_clients()}
     for sale in list_sales():
         if sale["client_id"] in out:
@@ -5477,6 +5512,10 @@ def client_stats():
             if item["client_id"] in out:
                 out[item["client_id"]][name].append(item)
     for s in out.values():
+        kind, s["buys"] = s["client"]["kind"], purchases.get(s["client"]["id"], [])
+        s["spent"] = round(sum(x["price"] or 0 for x in s["buys"]), 2)
+        s["is_seller"] = kind != "client" or bool(s["buys"])
+        s["is_client"] = kind != "seller" or bool(s["sales"] or s["appeals"] or s["debts"])
         s["owed"] = round(sum(d["left"] for d in s["debts"] if d["kind"] != "own"), 2)
         s["own"] = round(sum(d["left"] for d in s["debts"] if d["kind"] == "own"), 2)
         s["bought"] = round(sum(x["price"] for x in s["sales"]), 2)
@@ -5550,7 +5589,7 @@ def client_button(s, data):
         label += " · " + plural(len(s["sales"]), "покупка", "покупки", "покупок")
     if s["owed"] + s["own"] > 0:
         label += f" · 💳 {money_text(s['owed'] + s['own'])}"
-    return btn(f"👤 {label} · {day_text(s['last'])}", data)
+    return btn(f"{'🏪' if is_only_seller(s) else '👤'} {label} · {day_text(s['last'])}", data)
 
 
 def page_rows(items, page, prefix):
@@ -5566,7 +5605,7 @@ def page_rows(items, page, prefix):
 
 
 async def show_clients(message, edit, page=0):
-    stats = sorted(client_stats().values(), key=lambda s: (s["last"], s["client"]["id"]), reverse=True)
+    stats = sorted((s for s in client_stats().values() if s["is_client"]), key=lambda s: (s["last"], s["client"]["id"]), reverse=True)
     lines = ["👥 <b>Клиенты</b>"]
     if stats:
         lines += [f"Всего: {len(stats)} · купили повторно: {sum(s['days'] > 1 for s in stats)}", "",
@@ -5577,8 +5616,6 @@ async def show_clients(message, edit, page=0):
     part, nav = page_rows(stats, page, "k:list")
     rows = [[btn("➕ Новый клиент", "k:new")]]
     extra = [btn("💳 Кто должен", "dt:list")] if any(s["owed"] or s["own"] for s in stats) else []
-    if list_reminders():
-        extra.append(btn(f"⏰ Напоминания ({len(list_reminders())})", "rm:list:0"))
     rows += ([extra] if extra else []) + [[client_button(s, f"k:card:{s['client']['id']}")] for s in part] + nav
     if stats:
         rows.append([btn("📊 Откуда приходят", "k:stat")])
@@ -5615,8 +5652,8 @@ async def show_client(message, client_id, edit):
     if s is None:
         await show(message, "Клиент не найден (возможно, уже удалён).", kb([[btn("⬅️ К клиентам", "k:list:0")]]), edit)
         return
-    c = s["client"]
-    lines = [f"👤 <b>{esc(c['name'])}</b>"] + [esc(contact_text(x)) for x in c["contacts"]]
+    c, only_seller = s["client"], is_only_seller(s)
+    lines = [f"{'🏪' if only_seller else '👤'} <b>{esc(c['name'])}</b>"] + [esc(contact_text(x)) for x in c["contacts"]]
     if c["source"]:
         lines.append(f"📍 Откуда: {esc(c['source'])}")
     if c["note"]:
@@ -5626,7 +5663,19 @@ async def show_client(message, client_id, edit):
     if s["own"]:
         lines.append(f"🤝 Долг лично тебе: <b>{money_text(s['own'])}</b> <i>(в капитал не входит)</i>")
     reminders = list_reminders("r.status != 'done' AND r.client_id = ?", client_id)
-    lines += [f"⏰ {day_text(r['day'])}: {esc(cut(r['text'], 80))}" for r in reminders[:3]]
+    lines += [f"📅 {plan_when(r)}: {esc(cut(r['text'], 80))}" for r in reminders[:3]]
+    if s["is_seller"]:
+        lines += ["", f"🛒 Куплено у него: {buys_text(s)}" if s["buys"] else
+                  "🛒 Пока ничего не куплено. Продавца можно указать в карточке детали или у покупки целиком."]
+    if only_seller:
+        rows = [[btn(f"🛒 Что куплено ({len(s['buys'])})", f"sl:buys:{client_id}:0")]] if s["buys"] else []
+        rows.append([btn("📅 Запланировать", f"rm:new:{client_id}")]
+                    + ([btn("🔀 Объединить", f"k:merge:{client_id}:0")] if len(all_clients()) > 1 else []))
+        if reminders:
+            rows.append([btn(f"📅 Планы ({len(reminders)})", f"rm:list:{client_id}")])
+        rows.append([btn("✏️ Изменить", f"k:edit:{client_id}"), btn("⬅️ К продавцам", "sl:list:0")])
+        await show(message, "\n".join(lines), kb(rows), edit)
+        return
     lines += ["", f"💵 Покупок: {len(s['sales'])}" + (f" · на {money_text(s['bought'])}" if s["sales"] else "")]
     counts = defaultdict(int)
     for a in s["appeals"]:
@@ -5648,13 +5697,15 @@ async def show_client(message, client_id, edit):
             rows.append([btn(cut(f"💵 {x['title']} за {money_text(x['price'])}: оплата, гарантия", 60), f"k:sale:{x['key']}")])
     debt_row = [btn("✅ Долг вернули", f"dt:cl:{client_id}")] if s["owed"] or s["own"] else []
     rows.append(debt_row + [btn("💳 Записать долг", f"dt:new:{client_id}")])
-    rows.append([btn("⏰ Напомнить", f"rm:new:{client_id}"), btn("➕ Обращение", f"k:ask:{client_id}")])
+    rows.append([btn("📅 Запланировать", f"rm:new:{client_id}"), btn("➕ Обращение", f"k:ask:{client_id}")])
     if reminders:
-        rows.append([btn(f"⏰ Напоминания ({len(reminders)})", f"rm:list:{client_id}")])
+        rows.append([btn(f"📅 Планы ({len(reminders)})", f"rm:list:{client_id}")])
     link = [btn("🔗 Привязать продажу", f"k:sales:{client_id}:0")]
     if len(all_clients()) > 1:
         link.append(btn("🔀 Объединить", f"k:merge:{client_id}:0"))
     rows.append(link)
+    if s["buys"]:
+        rows.append([btn(f"🛒 Что куплено у него ({len(s['buys'])})", f"sl:buys:{client_id}:0")])
     if events:
         rows.append([btn(f"🕓 Открыть историю ({len(events)})", f"k:hist:{client_id}:0")])
     rows.append([btn("✏️ Изменить", f"k:edit:{client_id}"), btn("⬅️ К клиентам", "k:list:0")])
@@ -5669,9 +5720,14 @@ async def client_ask(message, state, step, text, rows, edit, **data):
     await state.update_data(step=step, prompt_id=sent.message_id, **data)
 
 
-async def ask_client_name(message, state, edit, sale=""):
-    back = f"k:who:{sale}" if sale else "k:list:0"
-    await client_ask(message, state, "name", "👤 <b>Новый клиент</b>\n\nКак зовут?", [[btn("❌ Отмена", back)]], edit, sale=sale)
+async def ask_client_name(message, state, edit, sale="", seller=""):
+    """sale: чья это покупка. seller: «new» — просто продавец, «p:12» — сразу указать его у детали или покупки."""
+    if seller:
+        back = "sl:list:0" if seller == "new" else f"sl:who:{seller}:0"
+        text = "🏪 <b>Новый продавец</b>\n\nКак называется лавка или как зовут человека?"
+    else:
+        back, text = f"k:who:{sale}" if sale else "k:list:0", "👤 <b>Новый клиент</b>\n\nКак зовут?"
+    await client_ask(message, state, "name", text, [[btn("❌ Отмена", back)]], edit, sale=sale, seller=seller)
 
 
 async def ask_contacts(message, state, client_id, new, edit):
@@ -5683,7 +5739,9 @@ async def ask_contacts(message, state, client_id, new, edit):
     rows = chunk([btn(f"{icon} {title}", f"k:ckind:{client_id}:{new}:{kind}")
                   for kind, (icon, title) in CONTACT_KINDS.items()], 2)
     rows += [[btn(f"🗑 {cut(contact_text(x), 40)}", f"k:cdel:{client_id}:{new}:{contact_key(x)}")] for x in c["contacts"]]
-    if new:
+    if new and c["kind"] == "seller":  # откуда пришёл, у продавца не спрашиваем
+        rows.append([btn("✅ Готово" if c["contacts"] else "Пропустить", f"k:card:{client_id}")])
+    elif new:
         rows.append([btn("➡️ Дальше" if c["contacts"] else "Пропустить", f"k:src:{client_id}")])
     else:
         rows.append([btn("✅ Готово", f"k:card:{client_id}")])
@@ -5751,7 +5809,7 @@ def client_cb(action, args=""):
 
 
 SALE_ARG = r":[pb]:\d+"
-GONE = "Уже удалено. Открой «👥 Клиенты» заново"
+GONE = "Уже удалено. Открой раздел заново"
 
 
 async def client_exists(cb, client_id):
@@ -5865,10 +5923,11 @@ async def cb_client_edit(cb: CallbackQuery, state: FSMContext):
     if not await client_exists(cb, client_id):
         return
     await state.clear()
+    seller = is_only_seller(client_stats()[client_id])
     await show(cb.message, f"✏️ <b>{esc(get_client(client_id)['name'])}</b>\n\nЧто изменить?", kb([
         [btn("👤 Имя", f"k:name:{client_id}"), btn("📞 Контакты", f"k:cont:{client_id}:0")],
-        [btn("📍 Откуда пришёл", f"k:src:{client_id}"), btn("📝 Заметка", f"k:note:{client_id}")],
-        [btn("🗑 Удалить клиента", f"k:del:{client_id}")],
+        ([] if seller else [btn("📍 Откуда пришёл", f"k:src:{client_id}")]) + [btn("📝 Заметка", f"k:note:{client_id}")],
+        [btn("🗑 Удалить продавца" if seller else "🗑 Удалить клиента", f"k:del:{client_id}")],
         [btn("⬅️ Назад", f"k:card:{client_id}")]]), True)
     await cb.answer()
 
@@ -5893,20 +5952,21 @@ async def cb_client_delete(cb: CallbackQuery, state: FSMContext):
     if not await client_exists(cb, client_id):
         return
     await state.clear()
+    s = client_stats()[client_id]
     if action == "delok":
         delete_client(client_id)
-        await show_clients(cb.message, True)
-        await cb.answer("Клиент удалён")
+        await (show_sellers if is_only_seller(s) else show_clients)(cb.message, True)
+        await cb.answer("Продавец удалён" if is_only_seller(s) else "Клиент удалён")
         return
-    s = client_stats()[client_id]
     waiting = list_reminders("r.status != 'done' AND r.client_id = ?", client_id)
-    await show(cb.message, f"Удалить клиента «{esc(s['client']['name'])}»? Это нельзя отменить.\n\n"
-               f"• Обращения удалятся: {len(s['appeals'])}.\n"
-               f"• Продажи останутся ({len(s['sales'])}), покупатель станет неизвестным.\n"
+    await show(cb.message, f"Удалить {'продавца' if is_only_seller(s) else 'клиента'} «{esc(s['client']['name'])}»? Это нельзя отменить.\n\n"
+               + ("" if is_only_seller(s) else f"• Обращения удалятся: {len(s['appeals'])}.\n"
+                  f"• Продажи останутся ({len(s['sales'])}), покупатель станет неизвестным.\n")
+               + (f"• Купленные у него детали останутся ({buys_text(s)}), но продавец у них сотрётся.\n" if s["buys"] else "")
                + (f"• ⚠️ <b>Долг бизнесу {money_text(s['owed'])} не возвращён.</b> Он спишется, капитал уменьшится. "
                   "Если деньги вернули, сначала отметь это.\n" if s["owed"] else "")
                + (f"• ⚠️ <b>Личный долг {money_text(s['own'])} не возвращён.</b> Запись о нём пропадёт.\n" if s["own"] else "")
-               + (f"• Напоминания удалятся: {len(waiting)}.\n" if waiting else "")
+               + (f"• Планы с ним удалятся: {len(waiting)}.\n" if waiting else "")
                + "• Наличка не изменится.",
                kb([[btn("🗑 Да, удалить", f"k:delok:{client_id}"), btn("Отмена", f"k:card:{client_id}")]]), True)
     await cb.answer()
@@ -6056,6 +6116,8 @@ async def cb_client_sales(cb: CallbackQuery, state: FSMContext):
 async def show_sources(message):
     groups = defaultdict(lambda: {"count": 0, "bought": 0.0, "earned": 0.0})
     for s in client_stats().values():
+        if not s["is_client"]:
+            continue
         g = groups[s["client"]["source"] or "Не указано"]
         g["count"] += 1
         g["bought"] += s["bought"]
@@ -6087,6 +6149,12 @@ async def cb_sources(cb: CallbackQuery, state: FSMContext):
 async def on_client_text(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     step, client_id, text = data["step"], data.get("client_id"), " ".join(message.text.split())
+    if data.get("seller", "") not in ("", "new"):
+        target, item_id = data["seller"].split(":")
+        if not current_seller(target, int(item_id), message.chat.id)[0]:
+            await state.clear()
+            await message.answer("Этой детали или покупки уже нет.")
+            return
     limit = {"name": 60, "contact": 100, "source": 40, "reason": 40}.get(step, 500)
     if not text or len(text) > limit:
         await message.answer(f"Слишком длинно: можно до {limit} символов. Напиши короче.")
@@ -6113,12 +6181,19 @@ async def on_client_text(message: Message, state: FSMContext, bot: Bot):
     await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
     if step == "name" and client_id is None:
         same = any(c["name"].lower() == text.lower() for c in all_clients())
-        client_id = add_client(text)
+        seller = data.get("seller", "")
+        client_id = add_client(text, "seller" if seller else "client")
         if data.get("sale") and get_sale(data["sale"]):
             set_buyer(data["sale"], client_id)
         if same:
-            await message.answer("Клиент с таким именем уже есть. Добавил ещё одного: если это тот же человек, "
+            await message.answer("Такое имя уже есть. Добавил ещё одного: если это тот же человек, "
                                  "нажми «🔀 Объединить» в его карточке.")
+        if ":" in seller:  # продавца добавляли прямо у детали: возвращаемся к ней
+            await state.clear()
+            set_seller(target, int(item_id), client_id, message.chat.id)
+            await message.answer(f"🏪 Добавил продавца: {esc(text)}. Контакты и заметку можно вписать в «🏪 Продавцы».")
+            await show_seller_target(message, target, int(item_id), edit=False)
+            return
         await ask_contacts(message, state, client_id, 1, edit=False)
     elif step == "contact":
         contacts, new = get_client(client_id)["contacts"], [data.get("kind") or guess_contact(text), text]
@@ -6147,20 +6222,20 @@ async def on_client_text(message: Message, state: FSMContext, bot: Bot):
 
 
 # ---------------------------------------------------------------------------
-# ДОЛГИ, ГАРАНТИЯ, НАПОМИНАНИЯ (с 0.97)
+# ДОЛГИ, ГАРАНТИЯ (с 0.97), ПЛАНЫ (с 0.99)
 # Долг — строка в debts, возвраты — в debt_pays (lost=1: списан, не вернут). kind долга:
 #   sale — заплатили не всё за продажу (sale_key), biz — дал из денег бизнеса: оба входят в капитал («Мне должны»);
 #   own — личные деньги владельца: виден, но капитал, наличку и рост не меняет.
-# Кнопки: dt: — долги, wr: — гарантия, rm: — напоминания, k:sale: — итог продажи.
+# Кнопки: dt: — долги, wr: — гарантия, rm: — планы, k:sale: — итог продажи.
 # ---------------------------------------------------------------------------
 DEBT_KINDS = {"sale": "💵 За продажу", "biz": "💼 Деньги бизнеса", "own": "🤝 Личные деньги"}
 WARRANTY_TERMS = {"14d": "14 дней", "1m": "Месяц", "3m": "3 месяца"}
 REMIND_DAYS = [(1, "Завтра"), (3, "3 дня"), (7, "Неделя"), (14, "2 недели"), (30, "Месяц")]
-REMIND_RETRY = {}  # id напоминания -> когда пробовать снова, если Telegram не принял
+REMIND_RETRY = {}  # id плана -> когда пробовать снова, если Telegram не принял
 
 
 class DeskForm(StatesGroup):
-    waiting = State()  # step: paid/debt/whose/back/warr/rday/rtext/sprice/sday/move/copies
+    waiting = State()  # step: paid/debt/whose/back/warr/ptext/pday/ptime/pedit/sprice/sday/move/copies
 
 
 DEBT_SQL = ("SELECT d.*, COALESCE((SELECT SUM(amount) FROM debt_pays p WHERE p.debt_id = d.id AND p.lost = 0), 0) AS back, "
@@ -6598,52 +6673,268 @@ async def cb_cancels(cb: CallbackQuery, state: FSMContext):
     await cb.answer()
 
 
-# --- напоминания ---
+# --- планы и напоминания (планы с 0.99) ---
+# План — строка в reminders. client_id 0 — без клиента; time пусто — напомнить в REMIND_HOUR;
+# deadline=1 — «сделать до этого дня»: напоминание приходит накануне и в сам день, early=1 — накануне уже не нужно.
+# status: wait — ждёт дня, sent — прислано (или напоминать было уже поздно), done — сделано.
+REMIND_AT = f"{REMIND_HOUR:02d}:00"
+WEEKDAYS = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+WEEKDAY_WORDS = ("понедельник", "вторник", "сред", "четверг", "пятниц", "суббот", "воскресен")
+MONTH_STEMS = ("янв", "фев", "мар", "апр", "ма", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
+PLAN_ICONS = [("📞", r"звон|набрать|уточн|написать|спросить|связаться"), ("🔧", r"ремонт|почин|чистк|почист|диагност"),
+              ("🛠", r"собрать|собери|сборк"), ("🛒", r"купить|забрать|заказать"), ("💵", r"продать|выложить|объявлен")]
+PLAN_COLS = ("client_id", "day", "text", "time", "deadline")
+
+
 def list_reminders(where="r.status != 'done'", *args):
-    """Невыполненные напоминания, ближайшие первыми. status: wait — ждёт дня, sent — прислано, done — сделано."""
+    """Невыполненные планы, ближайшие первыми. name — имя клиента или None."""
     with closing(db()) as conn:
         return [dict(r) for r in conn.execute(
-            f"SELECT r.*, c.name FROM reminders r JOIN clients c ON c.id = r.client_id WHERE {where} ORDER BY r.day, r.id", args)]
+            f"SELECT r.*, c.name FROM reminders r LEFT JOIN clients c ON c.id = r.client_id WHERE {where} "
+            "ORDER BY r.day, r.deadline, COALESCE(r.time, ''), r.id", args)]
 
 
 def get_reminder(reminder_id):
     return next(iter(list_reminders("r.id = ?", reminder_id)), None)
 
 
-def add_reminder(client_id, chat_id, day, text):
+def plan_state(day, clock, deadline):
+    """(status, early): то, о чём напоминать уже поздно, присылаться не будет."""
+    now = now_dt().strftime("%Y-%m-%d %H:%M")
+    eve = (date.fromisoformat(day) - timedelta(days=1)).isoformat()
+    return "sent" if f"{day} {clock or REMIND_AT}" <= now else "wait", int(not deadline or f"{eve} {REMIND_AT}" <= now)
+
+
+def add_reminder(client_id, chat_id, day, text, clock=None, deadline=0):
     with closing(db()) as conn, conn:
-        return conn.execute("INSERT INTO reminders (client_id, chat_id, day, text, created_at) VALUES (?, ?, ?, ?, ?)",
-                            (client_id, chat_id, day, text, now_text())).lastrowid
+        return conn.execute("INSERT INTO reminders (client_id, chat_id, day, text, time, deadline, status, early, created_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (client_id or 0, chat_id, day, text, clock, int(deadline), *plan_state(day, clock, deadline),
+                             now_text())).lastrowid
 
 
-def update_reminder(reminder_id, status, day=None):
+def edit_plan(reminder_id, **changes):
+    """Меняет план. Если он ещё не сделан, заново решает, когда о нём напоминать."""
+    r = get_reminder(reminder_id)
+    new = {k: changes.get(k, r[k]) for k in PLAN_COLS}
+    status, early = r["status"], r["early"]
+    if {"day", "time", "deadline"} & set(changes):
+        status, early = plan_state(new["day"], new["time"], new["deadline"])
     with closing(db()) as conn, conn:
-        conn.execute("UPDATE reminders SET status = ?, day = COALESCE(?, day) WHERE id = ?", (status, day, reminder_id))
+        conn.execute("UPDATE reminders SET client_id = ?, day = ?, text = ?, time = ?, deadline = ?, status = ?, early = ? "
+                     "WHERE id = ?", (*new.values(), status, early, reminder_id))
 
 
-def reminder_text(r):
+def set_plan_status(reminder_id, status):
+    with closing(db()) as conn, conn:
+        conn.execute("UPDATE reminders SET status = ?, done_at = ? WHERE id = ?",
+                     (status, now_text() if status == "done" else None, reminder_id))
+
+
+def delete_plan(reminder_id):
+    with closing(db()) as conn, conn:
+        conn.execute("DELETE FROM reminders WHERE id = ?", (reminder_id,))
+
+
+def day_short(day):
+    """'2026-12-28' -> '28.12, пн'. Год виден, только если он не текущий."""
+    d = date.fromisoformat(day)
+    return d.strftime("%d.%m" if d.year == now_dt().year else "%d.%m.%Y") + f", {WEEKDAYS[d.weekday()]}"
+
+
+def plan_when(r):
+    if r["deadline"]:
+        return f"до {day_short(r['day'])}"
+    return day_short(r["day"]) + (f" в {r['time']}" if r["time"] else "")
+
+
+def plan_icon(text):
+    return next((icon for icon, words in PLAN_ICONS if re.search(words, text.lower())), "📌")
+
+
+def parse_clock(text):
+    """«15», «в 15:30», «15.30», «1530» -> '15:30'. None, если не подошло."""
+    match = re.fullmatch(r"(?:в\s+)?(\d{1,2})(?:[:.\s]?(\d\d))?(?:\s*(?:ч|час\w*))?", text.strip().lower())
+    if not match or int(match[1]) > 23 or int(match[2] or 0) > 59:
+        return None
+    return f"{int(match[1]):02d}:{match[2] or '00'}"
+
+
+def parse_plan_day(text):
+    """«завтра», «28.12», «28 декабря», «27 числа», «в пятницу», «через 3 дня» -> день не раньше сегодняшнего или None."""
+    today, text = now_dt().date(), re.sub(r"^во?\s+", "", text.strip().lower())
+    words = {"": 0, "сегодня": 0, "завтра": 1, "послезавтра": 2}
+    if text in words:
+        return today + timedelta(days=words[text])
+    for i, stem in enumerate(WEEKDAY_WORDS):
+        if re.fullmatch(stem + r"\w{0,2}", text):
+            return today + timedelta(days=(i - today.weekday()) % 7 or 7)
+    match = re.fullmatch(r"(\d{1,2})(?:-?го)?\s+числ\w*", text)
+    if match:
+        for month in range(today.month, today.month + 12):  # ближайший месяц, где такое число ещё впереди
+            try:
+                day = date(today.year + (month - 1) // 12, (month - 1) % 12 + 1, int(match[1]))
+            except ValueError:
+                continue
+            if day >= today:
+                return day
+        return None
+    match = re.fullmatch(r"(\d{1,2})(?:-?го)?\s+([а-я]{3,})(?:\s+(\d{4}))?", text)
+    month = next((i + 1 for i, stem in enumerate(MONTH_STEMS) if match and match[2].startswith(stem)), None)
+    if month:
+        text = f"{match[1]}.{month}" + (f".{match[3]}" if match[3] else "")
+    if parse_day(text) == today:
+        return today
+    day = parse_term(text, today)
+    if day and len(re.findall(r"\d+", text)) == 2 and (day - today).days > 270:
+        return None  # «20.12» в конце декабря — скорее ошибка, чем планы на год вперёд
+    return day
+
+
+def parse_when(text):
+    """«28.12 15:00», «завтра в 15», «до 29.12» -> (день, время или None, срок ли это). None, если не подошло."""
+    text = " ".join(text.lower().split())
+    deadline = text.startswith("до ")
+    text, clock = text[3:] if deadline else text, None
+    match = re.search(r"(?:^|\s)(в\s+\d{1,2}(?:[:.]\d\d)?(?:\s*(?:ч|час\w*))?|\d{1,2}:\d\d)$", text)
+    if match:
+        clock = parse_clock(match[1])
+        if clock is None:
+            return None
+        text = text[:match.start()].strip()
+    day = parse_plan_day(text) if text or clock else None
+    return (day.isoformat(), clock, deadline and not clock) if day else None
+
+
+# --- экраны ---
+def reminder_text(r, head="⏰ <b>Напоминание</b>"):
     client = get_client(r["client_id"])
-    left = sum(d["left"] for d in list_debts("d.client_id = ?", r["client_id"]))
-    return "\n".join([f"⏰ <b>Напоминание</b> · {esc(client['name'])}"] + [esc(contact_text(x)) for x in client["contacts"]]
-                     + ([f"💳 Долг: {money_text(left)}"] if left > 0 else []) + ["", esc(r["text"])])
+    lines = [head, "", f"{plan_icon(r['text'])} {esc(r['text'])}"]
+    if client:
+        left = sum(d["left"] for d in list_debts("d.client_id = ?", client["id"]))
+        lines += ["", f"👤 {esc(client['name'])}"] + [esc(contact_text(x)) for x in client["contacts"]]
+        lines += [f"💳 Долг: {money_text(left)}"] if left > 0 else []
+    return "\n".join(lines + ["", f"{'⏳ Сделать' if r['deadline'] else '📅'} {plan_when(r)}"])
 
 
 def reminder_rows(r):
-    return [[btn("✅ Сделано", f"rm:done:{r['id']}"), btn("🕓 Отложить", f"rm:later:{r['id']}")],
-            [btn("👤 К клиенту", f"f:cl:{r['client_id']}")]]
+    """Кнопки под присланным напоминанием."""
+    last = [btn("📅 Планы", "rm:list:0")]
+    if r["name"]:
+        last.insert(0, btn("👤 К клиенту", f"f:cl:{r['client_id']}"))
+    return [[btn("✅ Сделано", f"rm:done:{r['id']}"), btn("🕓 Отложить", f"rm:later:{r['id']}")], last]
 
 
+def plans_title():
+    """Надпись кнопки в главном меню: сколько дел на сегодня и сколько просрочено."""
+    today = now_dt().date().isoformat()
+    days = [r["day"] for r in list_reminders()]
+    late, now = sum(d < today for d in days), days.count(today)
+    return "📅 Планы" + (f" · сегодня {now}" if now else "") + (f" · ❗️{late}" if late else "")
+
+
+async def show_plans(message, edit, client_id=0, page=0):
+    items = list_reminders("r.status != 'done' AND r.client_id = ?", client_id) if client_id else list_reminders()
+    client, today = get_client(client_id), now_dt().date().isoformat()
+    part, nav = page_rows(items, page, f"rm:list:{client_id}")
+    lines, head, numbers = ["📅 <b>Планы</b>" + (f" · {esc(client['name'])}" if client else "")], None, []
+    first = items.index(part[0]) + 1 if part else 1
+    for n, r in enumerate(part, first):
+        late = r["day"] < today
+        new = "❗️ Просрочено" if late else ("До " if r["deadline"] else "") + day_short(r["day"]) + \
+            (" · сегодня" if r["day"] == today else "")
+        if new != head:
+            lines += ["", f"<b>{new}</b>"]
+            head = new
+        when = f"{plan_when(r)} · " if late else f"{r['time']} · " if r["time"] else ""
+        who = f" · 👤 {esc(r['name'])}" if r["name"] and not client_id else ""
+        lines.append(f"{n}. {when}{plan_icon(r['text'])} {esc(cut(r['text'], 150))}{who}")
+        numbers.append(btn(str(n), f"rm:card:{r['id']}"))
+    lines += ["", "<i>Нажми номер, чтобы открыть, изменить или отметить сделанным.</i>" if items else
+              "Пока пусто. Запиши, что нужно сделать, и бот напомнит в нужный день."]
+    rows = chunk(numbers, 5) + nav + [[btn("➕ Новый план", f"rm:new:{client_id}")]]
+    if client_id:
+        rows.append([btn("⬅️ К клиенту", f"k:card:{client_id}"), btn("📅 Все планы", "rm:list:0")])
+    else:
+        rows += [[btn("✅ Сделанные", "rm:old:0")], [btn("🏠 Главное меню", "home")]]
+    await show(message, "\n".join(lines), kb(rows), edit)
+
+
+async def show_plan(message, reminder_id, edit, head="📅 <b>План</b>"):
+    r = get_reminder(reminder_id)
+    pid, client = r["id"], get_client(r["client_id"])
+    if r["status"] == "done":
+        rows = [[btn("↩️ Вернуть в планы", f"rm:undo:{pid}"), btn("🗑 Удалить", f"rm:del:{pid}")],
+                [btn("⬅️ К сделанным", "rm:old:0")]]
+        await show(message, reminder_text(r, "✅ <b>Сделано</b>" + (f" {day_text(r['done_at'])}" if r["done_at"] else "")),
+                   kb(rows), edit)
+        return
+    now, day = now_dt(), date.fromisoformat(r["day"])
+    bits = []
+    if r["deadline"] and not r["early"]:
+        bits.append(f"{day_short((day - timedelta(days=1)).isoformat())} в {REMIND_AT}")
+    if r["status"] == "wait":
+        bits.append(f"{day_short(r['day'])} в {r['time'] or REMIND_AT}")
+    note = "⏰ Напомню: " + " и ".join(bits) if bits else \
+        "❗️ Просрочено" if day < now.date() else "⏰ Сегодня напоминать уже не буду: время прошло"
+    if TEST_DB.get():
+        note += "\n<i>В тестовом режиме напоминания не приходят.</i>"
+    when = [btn("📅 День", f"rm:day:{pid}")] + ([] if r["deadline"] else [btn("🕐 Время", f"rm:time:{pid}")])
+    rows = [[btn("✅ Сделано", f"rm:done:{pid}"), btn("🕓 Отложить", f"rm:later:{pid}")], when,
+            [btn("📌 Не срок, а точный день" if r["deadline"] else "⏳ Это срок: сделать до этого дня", f"rm:term:{pid}")],
+            [btn("👤 Сменить клиента" if client else "👤 Указать клиента", f"rm:who:{pid}:0"), btn("✏️ Текст", f"rm:text:{pid}")]]
+    if client:
+        rows.append([btn(f"👤 Открыть: {cut(client['name'], 30)}", f"k:card:{client['id']}")])
+    rows.append([btn("🗑 Удалить", f"rm:del:{pid}"), btn("⬅️ К планам", "rm:list:0")])
+    await show(message, reminder_text(r, head) + f"\n{note}", kb(rows), edit)
+
+
+async def ask_plan_day(message, state, edit, head, **data):
+    """data: todo и client_id у нового плана или plan_id у записанного."""
+    rows = chunk([btn(title, f"rm:pick:{n}") for n, title in [(0, "Сегодня")] + REMIND_DAYS], 3)
+    back = f"rm:back:{data['plan_id']}" if "plan_id" in data else "rm:list:0"
+    await desk_ask(message, state, "pday", f"📅 {esc(cut(head, 200))}\n\nНа какой день?\n"
+                   "<i>Можно написать: 28.12 15:00, завтра в 15, в пятницу. Если это срок, напиши «до 29.12».</i>",
+                   rows + [[btn("❌ Отмена", back)]], edit, **data)
+
+
+async def save_plan_day(message, state, data, chat_id, when, edit):
+    """Последний шаг нового плана или новый день записанного. Возвращает текст ошибки или None."""
+    day, clock, deadline = when
+    if clock and f"{day} {clock}" <= now_dt().strftime("%Y-%m-%d %H:%M"):
+        return "Это время сегодня уже прошло. Напиши другое."
+    await state.clear()
+    if "plan_id" in data:
+        r = get_reminder(data["plan_id"])
+        deadline = deadline or (r["deadline"] and not clock)
+        edit_plan(r["id"], day=day, time=None if deadline else clock or r["time"], deadline=int(deadline))
+        await show_plan(message, r["id"], edit)
+    else:
+        plan_id = add_reminder(data.get("client_id"), chat_id, day, data["todo"], clock, deadline)
+        await show_plan(message, plan_id, edit, "✅ <b>План записан</b>")
+    return None
+
+
+# --- рассылка ---
 async def send_reminders(bot):
     """Присылает наступившие напоминания тому, кто их поставил. Если бот не работал, пришлёт позже."""
     now = now_dt()
-    if now.hour < REMIND_HOUR:
-        return
-    for r in list_reminders("r.status = 'wait' AND r.day <= ?", now.date().isoformat()):
+    today, clock = now.date().isoformat(), now.strftime("%H:%M")
+    tomorrow = (now.date() + timedelta(days=1)).isoformat()
+    for r in list_reminders("r.status = 'wait' AND r.day <= ?", tomorrow):
+        eve = r["day"] == tomorrow
+        if clock < (r["time"] or REMIND_AT) and (not r["time"] or r["day"] == today):
+            continue  # без времени и ночью после простоя не будим
+        if eve and (not r["deadline"] or r["early"]):
+            continue
         if (ALLOWED_IDS and r["chat_id"] not in ALLOWED_IDS) or REMIND_RETRY.get(r["id"], now) > now:
             continue
+        head = "⏳ <b>Завтра срок</b>" if eve else "⏳ <b>Сегодня срок</b>" if r["deadline"] and r["day"] == today \
+            else "⏰ <b>Напоминание</b>"
         try:
-            await bot.send_message(r["chat_id"], reminder_text(r), reply_markup=kb(reminder_rows(r)))
-            update_reminder(r["id"], "sent")
+            await bot.send_message(r["chat_id"], reminder_text(r, head), reply_markup=kb(reminder_rows(r)))
+            with closing(db()) as conn, conn:
+                conn.execute("UPDATE reminders SET early = 1, status = ? WHERE id = ?", ("wait" if eve else "sent", r["id"]))
             REMIND_RETRY.pop(r["id"], None)
         except Exception:
             REMIND_RETRY[r["id"]] = now + timedelta(minutes=30)
@@ -6659,72 +6950,173 @@ async def reminder_loop(bot):
         await asyncio.sleep(60)
 
 
-@dp.callback_query(F.data.regexp(r"^rm:new:\d+$"))
-async def cb_reminder_new(cb: CallbackQuery, state: FSMContext):
-    client_id = int(cb.data.split(":")[2])
-    if not await client_exists(cb, client_id):
-        return
-    rows = chunk([btn(title, f"rm:day:{client_id}:{n}") for n, title in REMIND_DAYS], 3)
-    await desk_ask(cb.message, state, "rday",
-                   f"⏰ <b>{esc(get_client(client_id)['name'])}</b>\n\nЧерез сколько дней напомнить?\n"
-                   "<i>Можно написать число дней или дату, например 15.03.</i>",
-                   rows + [[btn("❌ Отмена", f"k:card:{client_id}")]], True, client_id=client_id)
-    await cb.answer()
+# --- кнопки ---
+@dp.message(Command("plans"))
+async def cmd_plans(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    await state.clear()
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))  # недописанный вопрос
+    await show_plans(message, edit=False)
 
 
-async def ask_reminder_text(message, state, client_id, day, edit):
-    await desk_ask(message, state, "rtext",
-                   f"⏰ <b>{esc(get_client(client_id)['name'])}</b> · {day_text(day)} в {REMIND_HOUR}:00\n\nО чём напомнить? Напиши текст.",
-                   [[btn("❌ Отмена", f"k:card:{client_id}")]], edit, client_id=client_id, day=day)
-
-
-@dp.callback_query(F.data.regexp(r"^rm:day:\d+:\d{1,2}$"))
-async def cb_reminder_day(cb: CallbackQuery, state: FSMContext):
-    client_id, days = map(int, cb.data.split(":")[2:])
-    if await client_exists(cb, client_id):
-        day = (now_dt().date() + timedelta(days=days)).isoformat()
-        await ask_reminder_text(cb.message, state, client_id, day, edit=True)
-        await cb.answer()
-
-
-@dp.callback_query(F.data.regexp(r"^rm:list:\d+$"))
-async def cb_reminders(cb: CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data.regexp(r"^rm:list:\d+(:\d+)?$"))
+async def cb_plans(cb: CallbackQuery, state: FSMContext):
     """rm:list:0 — все, иначе одного клиента."""
     await state.clear()
-    client_id = int(cb.data.split(":")[2])
-    items = list_reminders("r.status != 'done' AND r.client_id = ?", client_id) if client_id else list_reminders()
-    rows = [[btn(cut(f"{'❗️' if r['status'] == 'sent' else '⏰'} {day_text(r['day'])} {r['name']}: {r['text']}", 100),
-                 f"rm:card:{r['id']}")] for r in items[:50]]
-    rows.append([btn("⬅️ К клиенту", f"k:card:{client_id}") if client_id else btn("⬅️ К клиентам", "k:list:0")])
-    text = "❗️ — уже присылал, но «Сделано» не нажато." if items else "Напоминаний нет."
-    await show(cb.message, f"⏰ <b>Напоминания</b>\n\n<i>{text}</i>", kb(rows), True)
+    client_id, page = (list(map(int, cb.data.split(":")[2:])) + [0])[:2]
+    if client_id and not await client_exists(cb, client_id):
+        return
+    await show_plans(cb.message, True, client_id, page)
     await cb.answer()
 
 
-@dp.callback_query(F.data.regexp(r"^rm:(card|done|later|del):\d+$") | F.data.regexp(r"^rm:to:\d+:\d{1,2}$"))
-async def cb_reminder(cb: CallbackQuery):
-    # Напоминание приходит в любой момент, поэтому начатый в чате ввод здесь не сбрасывается
-    bits = cb.data.split(":")
-    action, r = bits[1], get_reminder(int(bits[2]))
-    if r is None or r["status"] == "done":
-        await cb.answer("Это напоминание уже закрыто", show_alert=True)
+@dp.callback_query(F.data.regexp(r"^rm:old:\d+$"))
+async def cb_plans_done(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    items = sorted(list_reminders("r.status = 'done'"), key=lambda r: (r["done_at"] or r["day"], r["id"]), reverse=True)
+    part, nav = page_rows(items, int(cb.data.split(":")[2]), "rm:old")
+    rows = [[btn(cut(f"{day_text(r['done_at'] or r['day'])} {plan_icon(r['text'])} {r['text']}", 100), f"rm:card:{r['id']}")]
+            for r in part]
+    await show(cb.message, f"✅ <b>Сделанные планы</b>\nВсего: {len(items)}",
+               kb(rows + nav + [[btn("⬅️ К планам", "rm:list:0")]]), True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^rm:new:\d+$"))
+async def cb_plan_new(cb: CallbackQuery, state: FSMContext):
+    client_id = int(cb.data.split(":")[2])
+    if client_id and not await client_exists(cb, client_id):
         return
-    head, client_row = reminder_text(r), [btn("👤 К клиенту", f"f:cl:{r['client_id']}")]
-    if action in ("done", "del"):
-        update_reminder(r["id"], "done")
-        await show(cb.message, head + ("\n\n✅ <b>Сделано</b>" if action == "done" else "\n\n🗑 <b>Удалено</b>"),
-                   kb([client_row]), True)
-    elif action == "later":
-        await show(cb.message, head + "\n\n🕓 На сколько отложить?", kb([
-            [btn(title, f"rm:to:{r['id']}:{n}") for n, title in REMIND_DAYS[:3]],
-            [btn("⬅️ Назад", f"rm:card:{r['id']}")]]), True)
-    elif action == "to":
-        day = (now_dt().date() + timedelta(days=int(bits[3]))).isoformat()
-        update_reminder(r["id"], "wait", day)
-        await show(cb.message, head + f"\n\n🕓 Отложено до {day_text(day)}", kb([client_row]), True)
-    else:
-        await show(cb.message, head + f"\n\n📅 {day_text(r['day'])} в {REMIND_HOUR}:00", kb(
-            reminder_rows(r) + [[btn("🗑 Удалить", f"rm:del:{r['id']}"), btn("⬅️ К списку", "rm:list:0")]]), True)
+    who = f" · 👤 {esc(get_client(client_id)['name'])}" if client_id else ""
+    await desk_ask(cb.message, state, "ptext", f"📅 <b>Новый план</b>{who}\n\nЧто нужно сделать? Напиши.\n"
+                   "<i>Например: позвонить и спросить, всё ли хорошо.</i>",
+                   [[btn("❌ Отмена", f"k:card:{client_id}" if client_id else "rm:list:0")]], True, client_id=client_id or None)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^rm:pick:\d{1,2}$"))
+async def cb_plan_pick_day(cb: CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    # План создаётся здесь, поэтому второе нажатие не должно создать ещё один
+    if data.get("step") != "pday" or data.get("prompt_id") != cb.message.message_id \
+            or ("plan_id" in data and get_reminder(data["plan_id"]) is None):
+        await cb.answer("Кнопка устарела. Открой «📅 Планы» заново", show_alert=True)
+        return
+    day = (now_dt().date() + timedelta(days=int(cb.data.split(":")[2]))).isoformat()
+    await save_plan_day(cb.message, state, data, cb.message.chat.id, (day, None, False), edit=True)
+    await cb.answer("Записано")
+
+
+@dp.callback_query(F.data.regexp(r"^rm:(card|back|done|undo|later|del|delok|term|hour|day|time|notime|text):\d+$")
+                   | F.data.regexp(r"^rm:to:\d+:\d{1,2}$") | F.data.regexp(r"^rm:at:\d+:\d{4}$"))
+async def cb_plan(cb: CallbackQuery, state: FSMContext):
+    # Напоминание приходит в любой момент, поэтому «Сделано» и «Отложить» не сбрасывают начатый в чате ввод
+    bits = cb.data.split(":")
+    action, pid, now = bits[1], int(bits[2]), now_dt()
+    r = get_reminder(pid)
+    if r is None or (r["status"] == "done" and action not in ("card", "undo", "del", "delok")):
+        await cb.answer("Этот план уже закрыт", show_alert=True)
+        return
+    note, cancel = None, [btn("❌ Отмена", f"rm:back:{pid}")]
+    if action in ("back", "notime", "at"):
+        await state.clear()
+    if action == "done":
+        set_plan_status(pid, "done")
+        rows = [[btn("↩️ Вернуть", f"rm:undo:{pid}"), btn("📅 Планы", "rm:list:0")]]
+        if r["name"]:
+            rows.insert(0, [btn("👤 К клиенту", f"f:cl:{r['client_id']}"), btn("➕ Обращение", f"k:ask:{r['client_id']}")])
+        await show(cb.message, reminder_text(r, "✅ <b>Сделано</b>"), kb(rows), True)
+        await cb.answer("Сделано")
+        return
+    if action == "del":
+        await show(cb.message, reminder_text(r, "🗑 <b>Удалить план?</b>"),
+                   kb([[btn("🗑 Да, удалить", f"rm:delok:{pid}"), btn("Отмена", f"rm:card:{pid}")]]), True)
+        await cb.answer()
+        return
+    if action == "delok":
+        delete_plan(pid)
+        await show_plans(cb.message, True)
+        await cb.answer("План удалён")
+        return
+    if action == "later":
+        rows = [[btn(title, f"rm:to:{pid}:{n}") for n, title in REMIND_DAYS[:3]], [btn("⬅️ Назад", f"rm:card:{pid}")]]
+        if not r["deadline"]:
+            rows.insert(0, [btn("Напомнить через час", f"rm:hour:{pid}")])
+        await show(cb.message, reminder_text(r) + "\n\n🕓 " + (
+            "На сколько перенести срок?" if r["deadline"] else "На сколько отложить?"), kb(rows), True)
+        await cb.answer()
+        return
+    if action == "day":
+        await ask_plan_day(cb.message, state, True, r["text"], plan_id=pid)
+        await cb.answer()
+        return
+    if action == "time":
+        rows = chunk([btn(x, f"rm:at:{pid}:{x.replace(':', '')}") for x in ("10:00", "12:00", "14:00", "16:00", "18:00", "20:00")], 3)
+        await desk_ask(cb.message, state, "ptime", f"🕐 {esc(cut(r['text'], 200))}\n{day_short(r['day'])}\n\n"
+                       "Во сколько? Нажми или напиши, например 15:30.",
+                       rows + [[btn(f"Без времени (напомню в {REMIND_AT})", f"rm:notime:{pid}")], cancel], True, plan_id=pid)
+        await cb.answer()
+        return
+    if action == "text":
+        await desk_ask(cb.message, state, "pedit", f"✏️ Сейчас: {esc(r['text'])}\n\nНапиши новый текст.", [cancel], True, plan_id=pid)
+        await cb.answer()
+        return
+    if action == "undo":
+        if r["status"] == "done":
+            set_plan_status(pid, "wait")
+            edit_plan(pid, day=r["day"])
+            note = "Снова в планах"
+    elif action == "term":
+        edit_plan(pid, deadline=int(not r["deadline"]), time=None)
+    elif action == "notime":
+        edit_plan(pid, time=None)
+    elif action == "at":
+        clock = parse_clock(bits[3])
+        if clock is None or f"{r['day']} {clock}" <= now.strftime("%Y-%m-%d %H:%M"):
+            await show_plan(cb.message, pid, True)
+            await cb.answer("Это время уже прошло. Сначала поменяй день.", show_alert=True)
+            return
+        edit_plan(pid, time=clock, deadline=0)
+    elif action in ("to", "hour"):
+        if action == "hour":
+            moment = now + timedelta(hours=1)
+            edit_plan(pid, day=moment.date().isoformat(), time=moment.strftime("%H:%M"), deadline=0)
+        else:
+            # Срок переносится от него самого, остальное откладывается от сегодняшнего дня
+            start = max(now.date(), date.fromisoformat(r["day"])) if r["deadline"] else now.date()
+            edit_plan(pid, day=(start + timedelta(days=int(bits[3]))).isoformat())
+        r = get_reminder(pid)
+        await show(cb.message, reminder_text(r, f"🕓 <b>Отложено: {plan_when(r)}</b>"),
+                   kb([[btn("📅 Планы", "rm:list:0")]]), True)
+        await cb.answer()
+        return
+    await show_plan(cb.message, pid, True)
+    await cb.answer(note)
+
+
+@dp.callback_query(F.data.regexp(r"^rm:(who|set):\d+:\d+$"))
+async def cb_plan_client(cb: CallbackQuery, state: FSMContext):
+    _, action, pid, number = cb.data.split(":")
+    pid, number = int(pid), int(number)
+    r = get_reminder(pid)
+    if r is None or r["status"] == "done":
+        await cb.answer("Этот план уже закрыт", show_alert=True)
+        return
+    if action == "set":
+        if number and not await client_exists(cb, number):
+            return
+        edit_plan(pid, client_id=number)
+        await show_plan(cb.message, pid, True)
+        await cb.answer("Сохранено")
+        return
+    await state.clear()
+    people = sorted(client_stats().values(), key=lambda s: (s["last"], s["client"]["id"]), reverse=True)
+    part, nav = page_rows(people, number, f"rm:who:{pid}")
+    rows = [[client_button(s, f"rm:set:{pid}:{s['client']['id']}")] for s in part] + nav
+    if r["name"]:
+        rows.append([btn("🚶 Без клиента", f"rm:set:{pid}:0")])
+    await show(cb.message, f"📅 {esc(cut(r['text'], 200))}\n\n" + ("С кем связан план?" if people else
+               "Клиентов пока нет. Добавить можно в «👥 Клиенты»."), kb(rows + [[btn("⬅️ Назад", f"rm:card:{pid}")]]), True)
     await cb.answer()
 
 
@@ -6737,15 +7129,16 @@ async def on_desk_text(message: Message, state: FSMContext, bot: Bot):
     sale = get_sale(key) if key else None
     debt = get_debt(data["debt_id"]) if "debt_id" in data else None
     move = get_move(data["move_id"]) if "move_id" in data else None
+    plan = get_reminder(data["plan_id"]) if "plan_id" in data else None
     if (key and sale is None) or (client_id is not None and get_client(client_id) is None) or ("debt_id" in data and debt is None) \
-            or ("move_id" in data and move is None):
+            or ("move_id" in data and move is None) or ("plan_id" in data and plan is None):
         await state.clear()
-        await message.answer("Этой записи уже нет. Открой «👥 Клиенты» заново.")
+        await message.answer("Этой записи уже нет. Открой раздел заново.")
         return
     parsed = parse_money(text) if step in ("paid", "debt", "back", "sprice", "move") else None
     if step == "move":
         parsed = parsed or parse_note_money(text)
-    today, error, day = now_dt().date(), None, None
+    error, day, clock = None, None, None
     if step == "whose":
         error = "Выбери кнопкой выше, чьи это деньги."
     elif step in ("paid", "debt", "back", "sprice", "move") and parsed is None:
@@ -6756,11 +7149,23 @@ async def on_desk_text(message: Message, state: FSMContext, bot: Bot):
         error = f"Это больше цены продажи ({money_text(sale['price'])}). Напиши, сколько заплатили сразу."
     elif step == "back" and parsed[0] > debt["left"]:
         error = f"Осталось только {money_text(debt['left'])}. Напиши сумму поменьше."
-    elif step in ("warr", "rday"):
-        day = parse_term(text, sale_day(sale) if step == "warr" else today)
+    elif step == "warr":
+        day = parse_term(text, sale_day(sale))
         if day is None:
-            error = "Не понял срок 🤔 Напиши число дней, например 10, или дату позже " + \
-                    ("дня продажи." if step == "warr" else "сегодняшней.")
+            error = "Не понял срок 🤔 Напиши число дней, например 10, или дату позже дня продажи."
+    elif step == "pday":
+        when = parse_when(text)
+        error = await save_plan_day(message, state, data, message.chat.id, when, edit=False) if when else \
+            "Не понял день 🤔 Напиши не раньше сегодняшнего, например: завтра, 28.12 15:00 или до 29.12."
+        if error is None:
+            await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))
+            return
+    elif step == "ptime":
+        clock = parse_clock(text)
+        if clock is None:
+            error = "Не понял время 🤔 Напиши, например, 15:30."
+        elif f"{plan['day']} {clock}" <= now_dt().strftime("%Y-%m-%d %H:%M"):
+            error = "Это время уже прошло. Напиши другое или сначала поменяй день."
     elif step == "sday":
         day = parse_past_day(text)
         error = edit_sale_day(key, day) if day else "Не понял дату 🤔 Напиши день не позже сегодняшнего, например 23.12."
@@ -6774,7 +7179,7 @@ async def on_desk_text(message: Message, state: FSMContext, bot: Bot):
             error = "Копиями базы управляет только владелец бота и не в тестовом режиме."
         elif not re.fullmatch(r"\d{1,3}", text) or not 1 <= int(text) <= limit:
             error = f"Напиши число от 1 до {limit}."
-    elif step == "rtext" and len(text) > 500:
+    elif step in ("ptext", "pedit") and len(text) > 500:
         error = "Слишком длинно: можно до 500 символов."
     if error:
         await message.answer(error)
@@ -6787,8 +7192,8 @@ async def on_desk_text(message: Message, state: FSMContext, bot: Bot):
                         [btn("💼 Бизнеса: из налички в «Мне должны»", f"dt:biz:{client_id}")],
                         [btn("❌ Отмена", f"k:card:{client_id}")]], False, client_id=client_id, amount=amount, note=note)
         return
-    if step == "rday":
-        await ask_reminder_text(message, state, client_id, day.isoformat(), edit=False)
+    if step == "ptext":
+        await ask_plan_day(message, state, False, text, todo=text, client_id=client_id)
         return
     await state.clear()
     if step == "paid":
@@ -6809,11 +7214,12 @@ async def on_desk_text(message: Message, state: FSMContext, bot: Bot):
     elif step == "back":
         pay_debt(debt["id"], parsed[0])
         await show_debt(message, debt["id"], edit=False)
-    elif step == "rtext":
-        add_reminder(client_id, message.chat.id, data["day"], text)
-        await message.answer(f"⏰ Напомню {day_text(data['day'])} в {REMIND_HOUR}:00."
-                             + (" <i>В тестовом режиме напоминания не приходят.</i>" if TEST_DB.get() else ""))
-        await show_client(message, client_id, edit=False)
+    elif step in ("ptime", "pedit"):
+        if step == "ptime":
+            edit_plan(plan["id"], time=clock, deadline=0)
+        else:
+            edit_plan(plan["id"], text=text)
+        await show_plan(message, plan["id"], edit=False)
 
 
 # --- исправление записанного (с 0.98) ---
@@ -7022,6 +7428,10 @@ def merge_clients(keep_id, gone_id):
     with closing(db()) as conn, conn:
         for table in ("parts", "builds", "appeals", "debts", "cancels", "reminders"):
             conn.execute(f"UPDATE {table} SET client_id = ? WHERE client_id = ?", (keep_id, gone_id))
+        for table in ("parts", "lots"):
+            conn.execute(f"UPDATE {table} SET seller_id = ? WHERE seller_id = ?", (keep_id, gone_id))
+        if keep["kind"] != gone["kind"]:
+            conn.execute("UPDATE clients SET kind = 'both' WHERE id = ?", (keep_id,))
         conn.execute("UPDATE clients SET contacts = ?, source = ?, note = ?, created_at = ? WHERE id = ?",
                      (json.dumps(contacts, ensure_ascii=False), keep["source"] or gone["source"], note,
                       min(keep["created_at"], gone["created_at"]), keep_id))
@@ -7062,10 +7472,180 @@ async def cb_merge(cb: CallbackQuery, state: FSMContext):
     waiting = len(list_reminders("r.status != 'done' AND r.client_id = ?", gone_id))
     await show(cb.message, f"🔀 Останется: <b>{name}</b>\nУдалится: <b>{esc(s['client']['name'])}</b>\n\n"
                f"К «{name}» перейдут: покупок {len(s['sales'])}, обращений {len(s['appeals'])}, долгов {len(s['debts'])}, "
-               f"напоминаний {waiting}, контактов {len(s['client']['contacts'])}.\nДеньги не изменятся. Отменить это нельзя.",
+               f"купленного у него {len(s['buys'])}, "
+               f"планов {waiting}, контактов {len(s['client']['contacts'])}.\nДеньги не изменятся. Отменить это нельзя.",
                kb([[btn("✅ Объединить", f"k:mok:{keep_id}:{gone_id}")],
                    [btn("🔄 Оставить другую", f"k:mask:{gone_id}:{keep_id}")],
                    [btn("❌ Отмена", f"k:card:{keep_id}")]]), True)
+    await cb.answer()
+
+
+# --- продавцы (с 0.99) ---
+# Продавец — та же карточка в clients: kind «seller», а кто и покупает, и продаёт, виден в обоих списках.
+# Кто продал деталь, лежит в parts.seller_id. У покупки целиком продавец один на все детали, он же в lots.seller_id.
+# Куда выбираем продавца: p:<деталь>, l:<покупка целиком>, d:0 — недописанная покупка этого чата.
+def set_seller(target, item_id, seller_id, chat_id):
+    part = get_part(item_id) if target == "p" else None
+    if target == "d":
+        draft = load_draft(chat_id)
+        draft["seller"] = seller_id
+        save_draft(chat_id, draft)
+        return
+    lot_id = item_id if target == "l" else part["lot_id"]
+    with closing(db()) as conn, conn:
+        if lot_id:
+            conn.execute("UPDATE lots SET seller_id = ? WHERE id = ?", (seller_id, lot_id))
+            conn.execute("UPDATE parts SET seller_id = ? WHERE lot_id = ?", (seller_id, lot_id))
+        else:
+            conn.execute("UPDATE parts SET seller_id = ? WHERE id = ?", (seller_id, item_id))
+
+
+def current_seller(target, item_id, chat_id):
+    """(есть ли ещё такая деталь или покупка, id её продавца)."""
+    item = {"p": get_part, "l": get_lot, "d": lambda _: load_draft(chat_id)}[target](item_id)
+    return item is not None, item and item.get("seller" if target == "d" else "seller_id")
+
+
+def seller_line(seller_id):
+    seller = get_client(seller_id)
+    return f"🏪 Куплено у: {esc(seller['name'])}" if seller else ""
+
+
+def seller_btn(target, item_id, seller_id):
+    seller = get_client(seller_id)
+    return btn(f"🏪 Продавец: {cut(seller['name'], 30)}" if seller else "🏪 У кого куплено?", f"sl:who:{target}:{item_id}:0")
+
+
+def all_purchases():
+    """{id продавца: [покупки]}: детали по одной, покупка целиком — одной строкой. Новые первыми."""
+    with closing(db()) as conn:
+        parts = [_row_to_part(r) for r in conn.execute(f"SELECT {PART_COLS} FROM parts WHERE seller_id IS NOT NULL")]
+        lots = [dict(r) for r in conn.execute("SELECT * FROM lots WHERE seller_id IS NOT NULL")]
+        sold = {r["id"] for r in conn.execute("SELECT id FROM builds WHERE status = 'sold'")}
+    out = defaultdict(list)
+    for p in parts:
+        if not p["lot_id"]:
+            icon = "💵" if p["sold_price"] is not None or p["build_id"] in sold else "🛠" if p["build_id"] else "📦"
+            out[p["seller_id"]].append({"day": p["added_at"] or "", "title": f"{icon} {title_in_build(p)}", "price": part_price(p),
+                                        "data": f"f:view:{p['id']}"})
+    for lot in lots:
+        count = sum(part_count(p) for p in parts if p["lot_id"] == lot["id"])
+        out[lot["seller_id"]].append({"day": lot["day"] or "", "title": f"🛒 Покупка целиком, {count} шт.",
+                                      "price": lot["price"], "data": f"lotinfo:{lot['id']}"})
+    for items in out.values():
+        items.sort(key=lambda x: x["day"], reverse=True)
+    return out
+
+
+def buys_text(s):
+    return plural(len(s["buys"]), "покупка", "покупки", "покупок") + f" на {money_text(s['spent'])}"
+
+
+def is_only_seller(s):
+    return s["is_seller"] and not s["is_client"]
+
+
+def seller_button(s, data):
+    label = s["client"]["name"] + (f" · {buys_text(s)}" if s["buys"] else "")
+    return btn(f"{'🏪' if s['is_seller'] else '👤'} {label}", data)
+
+
+def sellers_first(stats):
+    """Для выбора продавца: сначала продавцы (у кого покупал недавно), потом клиенты."""
+    return sorted(stats.values(), key=lambda s: (s["is_seller"], s["buys"][0]["day"] if s["buys"] else "", s["last"]), reverse=True)
+
+
+async def show_sellers(message, edit, page=0):
+    stats = [s for s in sellers_first(client_stats()) if s["is_seller"]]
+    lines = ["🏪 <b>Продавцы</b>"]
+    if stats:
+        lines += [f"Всего: {len(stats)}", "", "<i>Лавки и люди, у которых ты покупаешь. Продавца можно указать в карточке детали "
+                  "или у покупки целиком.</i>"]
+    else:
+        lines += ["", "Пока никого нет. Добавь лавку или человека, у которого покупаешь, или укажи продавца в карточке детали."]
+    part, nav = page_rows(stats, page, "sl:list")
+    rows = [[btn("➕ Новый продавец", "sl:new")]] + [[seller_button(s, f"k:card:{s['client']['id']}")] for s in part] + nav
+    await show(message, "\n".join(lines), kb(rows + [[btn("⬅️ Назад", "home")]]), edit)
+
+
+async def show_seller_target(message, target, item_id, edit):
+    if target == "p":
+        await show_card(message, item_id, edit)
+    elif target == "l":
+        await show_lot_info(message, item_id, edit)
+    else:
+        await show_lot(message, message.chat.id, edit)
+
+
+@dp.message(Command("sellers"))
+async def cmd_sellers(message: Message, state: FSMContext, bot: Bot):
+    data = await state.get_data()
+    await state.clear()
+    await remove_keyboard(bot, message.chat.id, data.get("prompt_id"))  # недописанный вопрос
+    await show_sellers(message, edit=False)
+
+
+@dp.callback_query(F.data.regexp(r"^sl:list:\d+$"))
+async def cb_sellers(cb: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await show_sellers(cb.message, True, int(cb.data.split(":")[2]))
+    await cb.answer()
+
+
+@dp.callback_query(F.data == "sl:new")
+async def cb_seller_new(cb: CallbackQuery, state: FSMContext):
+    await ask_client_name(cb.message, state, edit=True, seller="new")
+    await cb.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^sl:buys:\d+:\d+$"))
+async def cb_seller_buys(cb: CallbackQuery, state: FSMContext):
+    seller_id, page = map(int, cb.data.split(":")[2:])
+    if not await client_exists(cb, seller_id):
+        return
+    await state.clear()
+    s = client_stats()[seller_id]
+    part, nav = page_rows(s["buys"], page, f"sl:buys:{seller_id}")
+    rows = [[btn(cut((f"{day_text(x['day'])} " if x["day"] else "") + x["title"]
+                     + (f" · {money_text(x['price'])}" if x["price"] is not None else ""), 100), x["data"])] for x in part]
+    await show(cb.message, f"🛒 <b>Куплено у: {esc(s['client']['name'])}</b>\n{buys_text(s)}\n\n"
+               "<i>📦 на складе · 🛠 в сборке · 💵 продано</i>",
+               kb(rows + nav + [[btn("⬅️ Назад", f"k:card:{seller_id}")]]), True)
+    await cb.answer()
+
+
+@dp.callback_query(F.data.regexp(r"^sl:(who|set|newfor|back):[pld]:\d+(:\d+)?$"))
+async def cb_seller_pick(cb: CallbackQuery, state: FSMContext):
+    _, action, target, item_id, *rest = cb.data.split(":")
+    item_id, number, chat_id = int(item_id), int(rest[0]) if rest else 0, cb.message.chat.id
+    exists, seller_id = current_seller(target, item_id, chat_id)
+    if not exists:
+        await cb.answer("Этой детали или покупки уже нет", show_alert=True)
+        return
+    if action == "newfor":
+        await ask_client_name(cb.message, state, edit=True, seller=f"{target}:{item_id}")
+        await cb.answer()
+        return
+    if action == "set" and number and not await client_exists(cb, number):
+        return
+    await state.clear()
+    if action != "who":
+        if action == "set":
+            set_seller(target, item_id, number or None, chat_id)
+        await show_seller_target(cb.message, target, item_id, True)
+        await cb.answer("Сохранено" if action == "set" else None)
+        return
+    part, nav = page_rows(sellers_first(client_stats()), number, f"sl:who:{target}:{item_id}")
+    rows = [[seller_button(s, f"sl:set:{target}:{item_id}:{s['client']['id']}")] for s in part] + nav
+    rows.append([btn("➕ Новый продавец", f"sl:newfor:{target}:{item_id}")])
+    if get_client(seller_id):
+        rows.append([btn("👁 Открыть карточку", f"k:card:{seller_id}"), btn("🚫 Убрать", f"sl:set:{target}:{item_id}:0")])
+    item = get_part(item_id) if target == "p" else None
+    what = f"🧩 <b>{esc(title_in_build(item))}</b>" if item else "🛒 <b>Покупка целиком</b>"
+    if item and item["lot_id"]:
+        what += "\n<i>Деталь из покупки целиком: продавец запишется всей покупке.</i>"
+    await show(cb.message, f"{what}\n{seller_line(seller_id)}\n\nУ кого куплено?",
+               kb(rows + [[btn("⬅️ Назад", f"sl:back:{target}:{item_id}")]]), True)
     await cb.answer()
 
 
@@ -7273,9 +7853,11 @@ async def cb_copies(cb: CallbackQuery, state: FSMContext):
 # --- поиск комплектующих (с 0.95) ------------------------------------------------------------------
 # Как ещё называют категорию: «видеокарта 8 гб», «озу ddr4»
 SEARCH_WORDS = {
-    "mb": "материнская плата материнка мать", "cpu": "процессор проц", "ram": "оперативная память оперативка озу",
-    "ssd": "ссд накопитель диск", "hdd": "хдд жесткий диск накопитель винчестер", "case": "корпус",
-    "fan": "вентилятор", "gpu": "видеокарта видяха", "psu": "блок питания бп", "cooler": "кулер", "other": "прочее",
+    "mb": "материнская плата материнка мать материнские платы материнки", "cpu": "процессор процессоры проц",
+    "ram": "оперативная память оперативка озу", "ssd": "ссд накопитель накопители диск диски",
+    "hdd": "хдд жесткий диск жесткие диски накопитель накопители винчестер", "case": "корпус корпуса",
+    "fan": "вентилятор вентиляторы", "gpu": "видеокарта видеокарты видяха видяхи", "psu": "блок питания бп блоки питания",
+    "cooler": "кулер кулеры", "other": "прочее",
 }
 # Русское написание -> как в названиях деталей (голосовой ввод часто пишет по-русски)
 SEARCH_ALIASES = {
@@ -7303,7 +7885,7 @@ def search_text(part):
         value = data.get(fld["key"])
         if fld["key"] in ("name", "count", "price", "health", "v12_unit") or value in (None, "", [], "Есть", "Нет"):
             continue
-        lines.append(plain(fld, value, data))
+        lines.append(("сокет " if fld["key"] == "socket" else "") + plain(fld, value, data))
         if fld["key"] == "size" and part["cat"] in ("ssd", "hdd") and isinstance(value, (int, float)) \
                 and value >= 1000 and value % 1000 == 0:
             lines.append(f"{int(value // 1000)} тб")
@@ -7358,6 +7940,80 @@ def found_count(found):
     return sum(map(len, found.values()))
 
 
+# Опечатки (с 0.99): слова сравниваются в латинице, поэтому «райзн», «rysen» и «Ryzen» — почти одно и то же
+LATIN = str.maketrans(dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+                               "a b v g d e e zh z i i k l m n o p r s t u f h c ch sh sh  y  e yu ya".split(" "))))
+FIX_PREFIX = "fx:"
+
+
+def base_words():
+    """({слово из базы в латинице: как показать}, {числа из базы})."""
+    with closing(db()) as conn:
+        parts = [_row_to_part(r) for r in conn.execute(f"SELECT {PART_COLS} FROM parts")]
+        names = [r["name"] for r in conn.execute("SELECT name FROM builds UNION ALL SELECT name FROM clients")]
+    parts = [p for p in parts if p["cat"] in CATEGORIES]
+    texts = [str(p["data"].get("name", "")) for p in parts] + names + list({search_text(p) for p in parts})
+    words, numbers = {}, set()
+    for run in re.findall(r"[^\W\d_]+|\d+", "\n".join(texts)):
+        if run.isdigit():
+            numbers.add(run)
+        elif len(run) > 2:
+            words.setdefault(run.lower().translate(LATIN), run)
+    for ru, en in SEARCH_ALIASES.items():  # «райзен» звучит не как ryzen, поэтому сравниваем и с русским написанием
+        if en in words:
+            words.setdefault(ru.translate(LATIN), words[en])
+    return words, numbers
+
+
+def near_number(a, b):
+    """Одна ошибка в числе: не та цифра, лишняя, пропущенная или две соседние местами."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    if len(a) == len(b):
+        diff = [i for i in range(len(a)) if a[i] != b[i]]
+        return len(diff) == 1 or (len(diff) == 2 and diff[1] == diff[0] + 1 and a[diff[0]] == b[diff[1]] and a[diff[1]] == b[diff[0]])
+    short, long = sorted((a, b), key=len)
+    return any(long[:i] + long[i + 1:] == short for i in range(len(long)))
+
+
+def suggest(query, limit=3):
+    """Похожие запросы, по которым в базе точно что-то есть. Сам бот ничего не заменяет, выбирает человек."""
+    query = " ".join(query.split())
+    runs = re.findall(r"[^\W\d_]+|\d+", query)
+    if not runs or len(runs) > 6:
+        return []
+    words, numbers = base_words()
+    variants = []
+    for run in runs:
+        near = []
+        if run.isdigit() and len(run) > 2:
+            near = [(0.2 if len(n) == len(run) else 0.3, n) for n in sorted(numbers) if near_number(run, n)]
+        elif not run.isdigit() and len(run) > 2:
+            latin = run.lower().translate(LATIN)
+            near = [(1 - ratio, words[w]) for w in words
+                    if words[w].lower() != run.lower() and (ratio := difflib.SequenceMatcher(None, latin, w).ratio()) >= 0.75]
+        variants.append([(0, run)] + sorted(near)[:4])
+    out, seen = [], {query.lower()}
+    for combo in sorted(itertools.product(*variants), key=lambda c: sum(x[0] for x in c))[:60]:
+        fixed = iter(x[1] for x in combo)
+        text = re.sub(r"[^\W\d_]+|\d+", lambda _: next(fixed), query)
+        if text.lower() in seen or len((TEST_MARK + FIX_PREFIX + text).encode()) > 64:
+            continue
+        seen.add(text.lower())
+        if found_count(search_all(text)):
+            out.append(text)
+            if len(out) == limit:
+                break
+    return out
+
+
+@dp.callback_query(F.data.startswith(FIX_PREFIX))
+async def cb_fixed_query(cb: CallbackQuery):
+    query = cb.data[len(FIX_PREFIX):]
+    await show_found(cb.message, query, search_all(query), edit=True)
+    await cb.answer()
+
+
 def found_build_label(build, parts):
     names = ", ".join(title_in_build(p) for p in parts[:2]) + ("…" if len(parts) > 2 else "")
     return build["name"] + (f" · {names}" if parts else "")
@@ -7368,12 +8024,14 @@ async def show_found(message, query, found, edit):
     query = " ".join(query.split())
     query = query if len(query) <= 60 else query[:59] + "…"
     if not found_count(found):
-        await show(message, f"🔍 <b>{esc(query)}</b>\n\nНичего не нашёл ни на складе, ни в сборках, ни в проданном, ни среди клиентов.",
-                   kb([[btn("🧩 Комплектующие", "parts"), btn("🏠 Главное меню", "home")]]), edit)
+        fixes = [[btn(f"🔍 {text}", FIX_PREFIX + text)] for text in suggest(query)]
+        await show(message, f"🔍 <b>{esc(query)}</b>\n\nНичего не нашёл ни на складе, ни в сборках, ни в проданном, ни среди "
+                   "клиентов и продавцов." + ("\n\nВозможно, вы имели в виду:" if fixes else ""),
+                   kb(fixes + [[btn("🧩 Комплектующие", "parts"), btn("🏠 Главное меню", "home")]]), edit)
         return
     lines, rows = [f"🔍 <b>{esc(query)}</b>", ""], []
     if found["clients"]:
-        lines.append(f"👥 Клиенты: {len(found['clients'])}")
+        lines.append(f"👥 Клиенты и продавцы: {len(found['clients'])}")
         rows += [[btn(f"👤 {c['name']}", f"f:cl:{c['id']}")] for c in found["clients"][:SEARCH_LIMIT]]
     if found["stock"]:
         lines.append(f"📦 На складе: <b>{sum(part_count(p) for g in found['stock'] for p in g)} шт.</b>")
@@ -7444,6 +8102,8 @@ async def on_free_text(message: Message, state: FSMContext):
             [btn("➖ Личная трата", "qm:out"), btn("➕ Вложение", "qm:in")]]
     if count:
         rows.append([btn(f"🔍 Найти в базе ({count})", "qm:find")])
+    elif note or (amount >= 1000 and amount % 50):  # «ртх 3600», «5060»: похоже на модель с ошибкой, а не на деньги
+        rows += [[btn(f"🔍 Возможно, это {text}", FIX_PREFIX + text)] for text in suggest(message.text, 1)]
     rows.append([btn("❌ Отмена", "qm:no")])
     sent = await message.answer(
         f"💵 <b>{money_text(amount)}</b>" + (f" · {esc(note)}" if note else "") + "\n\nЧто это?",
