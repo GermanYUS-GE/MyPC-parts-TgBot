@@ -81,7 +81,7 @@ BACKUP_HOUR = 23
 # Планы без указанного времени (с 0.97) напоминают о себе в этот час нужного дня
 REMIND_HOUR = 11
 
-VERSION = "0.99"
+VERSION = "0.99.1"
 
 # Часовой пояс для дат продаж и статистики: сдвиг от UTC в часах.
 # Тбилиси = 4. Нужен, чтобы на сервере (где часы обычно по UTC) даты не уезжали.
@@ -6837,22 +6837,24 @@ async def show_plans(message, edit, client_id=0, page=0):
     items = list_reminders("r.status != 'done' AND r.client_id = ?", client_id) if client_id else list_reminders()
     client, today = get_client(client_id), now_dt().date().isoformat()
     part, nav = page_rows(items, page, f"rm:list:{client_id}")
-    lines, head, numbers = ["📅 <b>Планы</b>" + (f" · {esc(client['name'])}" if client else "")], None, []
-    first = items.index(part[0]) + 1 if part else 1
-    for n, r in enumerate(part, first):
+    lines, head, rows = ["📅 <b>Планы</b>" + (f" · {esc(client['name'])}" if client else "")], None, []
+    for r in part:
         late = r["day"] < today
         new = "❗️ Просрочено" if late else ("До " if r["deadline"] else "") + day_short(r["day"]) + \
             (" · сегодня" if r["day"] == today else "")
         if new != head:
             lines += ["", f"<b>{new}</b>"]
             head = new
-        when = f"{plan_when(r)} · " if late else f"{r['time']} · " if r["time"] else ""
+        clock = f"{r['time'] or REMIND_AT} · "
+        # ⏰ — напоминание ещё придёт; у срока оно приходит дважды, об этом сказано в карточке
+        when = f"{plan_when(r)} · " if late else f"⏰ {clock}" if r["status"] == "wait" else clock if r["time"] else ""
         who = f" · 👤 {esc(r['name'])}" if r["name"] and not client_id else ""
-        lines.append(f"{n}. {when}{plan_icon(r['text'])} {esc(cut(r['text'], 150))}{who}")
-        numbers.append(btn(str(n), f"rm:card:{r['id']}"))
-    lines += ["", "<i>Нажми номер, чтобы открыть, изменить или отметить сделанным.</i>" if items else
+        lines.append(f"{when}{plan_icon(r['text'])} {esc(cut(r['text'], 150))}{who}")
+        rows.append([btn(f"{'❗️' if late else plan_icon(r['text'])} {cut(r['text'], 60)}", f"rm:card:{r['id']}")])
+    lines += ["", "<i>⏰ — в этот день и час бот сам пришлёт сообщение. Нажми на план, чтобы открыть, изменить "
+              "или отметить сделанным.</i>" if items else
               "Пока пусто. Запиши, что нужно сделать, и бот напомнит в нужный день."]
-    rows = chunk(numbers, 5) + nav + [[btn("➕ Новый план", f"rm:new:{client_id}")]]
+    rows += nav + [[btn("➕ Новый план", f"rm:new:{client_id}")]]
     if client_id:
         rows.append([btn("⬅️ К клиенту", f"k:card:{client_id}"), btn("📅 Все планы", "rm:list:0")])
     else:
@@ -7862,18 +7864,28 @@ SEARCH_WORDS = {
 # Русское написание -> как в названиях деталей (голосовой ввод часто пишет по-русски)
 SEARCH_ALIASES = {
     "райзен": "ryzen", "интел": "intel", "амд": "amd", "ртх": "rtx", "гтх": "gtx", "радеон": "radeon",
-    "ддр": "ddr", "ссд": "ssd", "нвме": "nvme", "кингстон": "kingston", "самсунг": "samsung", "асус": "asus",
+    "рх": "rx", "ай": "i", "ддр": "ddr", "ссд": "ssd", "нвме": "nvme", "кингстон": "kingston", "самсунг": "samsung", "асус": "asus",
     "гигабайт": "gigabyte", "мси": "msi", "зеон": "xeon", "gb": "гб", "tb": "тб",
 }
+# Русские буквы вместо латинских: по звучанию («и5» — i5, «б450» — B450) и по виду («х99» — X99, «н61» — H61)
+LATIN = str.maketrans(dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+                               "a b v g d e e zh z i i k l m n o p r s t u f h c ch sh sh  y  e yu ya".split(" "))))
+LOOKALIKE = str.maketrans("авекмнорстух", "abekmhopctyx")
 SEARCH_LIMIT = 10  # кнопок в каждом разделе
 
 
+def spellings(run):
+    """Как ещё могли записать это слово в названии: «и» -> и, i; «ртх» -> ртх, rtx."""
+    out = [run, SEARCH_ALIASES.get(run), run.translate(LATIN), run.translate(LOOKALIKE) if len(run) < 4 else None]
+    return list(dict.fromkeys(x for x in out if x))
+
+
 def search_word_re(word):
-    """«i5-12400» найдёт «i5 12400F», «5600» найдёт «5600X», но «60» не найдёт «3060»."""
+    """«i5-12400» и «и5 12400» найдут «i5 12400F», «5600» найдёт «5600X», но «60» не найдёт «3060»."""
     runs = re.findall(r"[^\W\d_]+|\d+", word)
     if not runs:
         return None
-    alts = [f"(?:{r}|{SEARCH_ALIASES[r]})" if r in SEARCH_ALIASES else r for r in runs]
+    alts = ["(?:" + "|".join(spellings(r)) + ")" for r in runs]
     start = r"(?<!\d)" if runs[0].isdigit() else r"(?<![^\W\d_])"
     return re.compile(start + r"[^\w\n]*".join(alts) + (r"(?!\d)" if runs[-1].isdigit() else ""))
 
@@ -7941,8 +7953,6 @@ def found_count(found):
 
 
 # Опечатки (с 0.99): слова сравниваются в латинице, поэтому «райзн», «rysen» и «Ryzen» — почти одно и то же
-LATIN = str.maketrans(dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
-                               "a b v g d e e zh z i i k l m n o p r s t u f h c ch sh sh  y  e yu ya".split(" "))))
 FIX_PREFIX = "fx:"
 
 
